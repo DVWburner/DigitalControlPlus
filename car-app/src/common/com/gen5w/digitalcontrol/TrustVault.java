@@ -107,6 +107,7 @@ public final class TrustVault {
     private String carPrivPkcs8B64 = "";
     private String remoteServerUrl = EditionConfig.DEFAULT_REMOTE_URL;
     private String remoteAccountToken = "";
+    private final Map<String, String> serverPasswordsByUrl = new LinkedHashMap<String, String>();
     private volatile long trustRevision = 1L;
 
     private final Map<String, TrustedPhone> phones = new LinkedHashMap<String, TrustedPhone>();
@@ -208,6 +209,7 @@ public final class TrustVault {
         carPubSpkiB64 = "";
         carPrivPkcs8B64 = "";
         remoteAccountToken = "";
+        serverPasswordsByUrl.clear();
         phones.clear();
         executedCommandIds.clear();
         trustRevision++;
@@ -327,16 +329,64 @@ public final class TrustVault {
     public synchronized void setRemoteServerUrl(String url) {
         String normalized = RemoteEnvelope.normalizeServerUrl(url);
         this.remoteServerUrl = normalized;
+        if (normalized.isEmpty()) {
+            this.remoteAccountToken = "";
+        } else {
+            String saved = serverPasswordsByUrl.get(normalized);
+            this.remoteAccountToken = saved == null ? "" : saved;
+        }
         this.trustRevision++;
         saveLocked();
     }
 
     public synchronized String getRemoteAccountToken() {
-        return remoteAccountToken;
+        if (remoteServerUrl != null && !remoteServerUrl.isEmpty()) {
+            String saved = serverPasswordsByUrl.get(remoteServerUrl);
+            if (saved != null && !saved.isEmpty()) {
+                return saved;
+            }
+        }
+        return remoteAccountToken == null ? "" : remoteAccountToken;
+    }
+
+    public synchronized String getServerPasswordForUrl(String url) {
+        String normalized = RemoteEnvelope.normalizeServerUrl(url);
+        if (normalized.isEmpty()) return "";
+        String saved = serverPasswordsByUrl.get(normalized);
+        if (saved != null) return saved;
+        if (normalized.equals(remoteServerUrl)) {
+            return remoteAccountToken == null ? "" : remoteAccountToken;
+        }
+        return "";
     }
 
     public synchronized void setRemoteAccountToken(String token) {
-        this.remoteAccountToken = token == null ? "" : token.trim();
+        String clean = token == null ? "" : token.trim();
+        this.remoteAccountToken = clean;
+        if (remoteServerUrl != null && !remoteServerUrl.isEmpty()) {
+            if (clean.isEmpty()) {
+                serverPasswordsByUrl.remove(remoteServerUrl);
+            } else {
+                serverPasswordsByUrl.put(remoteServerUrl, clean);
+            }
+        }
+        this.trustRevision++;
+        saveLocked();
+    }
+
+    public synchronized void setServerPasswordForUrl(String url, String password) {
+        String normalized = RemoteEnvelope.normalizeServerUrl(url);
+        String clean = password == null ? "" : password.trim();
+        if (!normalized.isEmpty()) {
+            if (clean.isEmpty()) {
+                serverPasswordsByUrl.remove(normalized);
+            } else {
+                serverPasswordsByUrl.put(normalized, clean);
+            }
+        }
+        if (normalized.equals(remoteServerUrl)) {
+            this.remoteAccountToken = clean;
+        }
         this.trustRevision++;
         saveLocked();
     }
@@ -360,7 +410,24 @@ public final class TrustVault {
             carPubSpkiB64 = j.optString("carPubSpkiB64", "");
             carPrivPkcs8B64 = j.optString("carPrivPkcs8B64", "");
             remoteServerUrl = j.optString("remoteServerUrl", EditionConfig.DEFAULT_REMOTE_URL);
-            remoteAccountToken = j.optString("remoteAccountToken", "");
+            remoteAccountToken = j.optString("remoteAccountToken", "").trim();
+            serverPasswordsByUrl.clear();
+            JSONObject pwMap = j.optJSONObject("serverPasswordsByUrl");
+            if (pwMap != null) {
+                java.util.Iterator<String> keys = pwMap.keys();
+                while (keys.hasNext()) {
+                    String rawK = keys.next();
+                    String k = RemoteEnvelope.normalizeServerUrl(rawK);
+                    String v = pwMap.optString(rawK, "").trim();
+                    if (!k.isEmpty() && !v.isEmpty()) {
+                        serverPasswordsByUrl.put(k, v);
+                    }
+                }
+            }
+            if (!remoteServerUrl.isEmpty() && !remoteAccountToken.isEmpty()
+                    && !serverPasswordsByUrl.containsKey(remoteServerUrl)) {
+                serverPasswordsByUrl.put(remoteServerUrl, remoteAccountToken);
+            }
             trustRevision = j.optLong("trustRevision", 1L);
 
             phones.clear();
@@ -403,6 +470,13 @@ public final class TrustVault {
             j.put("carPrivPkcs8B64", carPrivPkcs8B64);
             j.put("remoteServerUrl", remoteServerUrl);
             j.put("remoteAccountToken", remoteAccountToken);
+            JSONObject pwObj = new JSONObject();
+            for (Map.Entry<String, String> e : serverPasswordsByUrl.entrySet()) {
+                if (e.getKey() != null && !e.getKey().isEmpty() && e.getValue() != null && !e.getValue().isEmpty()) {
+                    pwObj.put(e.getKey(), e.getValue());
+                }
+            }
+            j.put("serverPasswordsByUrl", pwObj);
             j.put("trustRevision", trustRevision);
 
             JSONArray arr = new JSONArray();

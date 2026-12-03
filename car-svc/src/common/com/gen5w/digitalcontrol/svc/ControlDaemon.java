@@ -41,8 +41,12 @@ public final class ControlDaemon {
     private static final long SERVICE_WATCHDOG_MS = 8_000L;
     private static final long ACTIVE_POLL_MS = 650L;
     private static final long IDLE_POLL_MS = 3_500L;
+    private static final long STANDBY_POLL_MS = 15_000L;
+    private static final long SHUTDOWN_POLL_MS = 30_000L;
     private static final long DEMAND_WINDOW_MS = 12_000L;
-    private static final long CAR_CMD_TIMEOUT_MS = 4_500L;
+    private static final long CAR_CMD_TIMEOUT_MS = 8_500L;
+    private static final long CLIENT_ALIVE_GRACE_MS = 45_000L;
+    private static final long MIN_STARTSERVICE_INTERVAL_MS = 30_000L;
 
     private final File dataDir;
     private final File modDir;
@@ -55,6 +59,8 @@ public final class ControlDaemon {
     private final Map<String, String> mergedValues = new LinkedHashMap<String, String>();
     private volatile JSONObject cachedVehicleJson;
     private volatile long lastDemandElapsedMs = 0L;
+    private volatile long lastClientIpcElapsedMs = 0L;
+    private volatile long lastStartServiceElapsedMs = 0L;
     private volatile boolean running = true;
     private volatile LocalServerSocket serverSocket;
     private volatile long settingsLastModMs = -1L;
@@ -106,6 +112,7 @@ public final class ControlDaemon {
         this.dataDir = dataDir;
         this.modDir = modDir;
         DiagLogger.init(dataDir);
+        PowerDiagRecorder.init(dataDir);
     }
 
     private void run() {
@@ -140,6 +147,7 @@ public final class ControlDaemon {
 
     private void verifyInstallAnchorAndStartLinkService() {
         if (isModDisabled()) return;
+        if (directCar.isPreparingOrSystemOff()) return;
         if (!"1".equals(pmHelper.getSystemProp("sys.boot_completed", "0"))) return;
 
         pmHelper.ensurePackageEnabled(SvcEditionConfig.APP_PACKAGE);
@@ -149,16 +157,30 @@ public final class ControlDaemon {
         }
         File stampFile = new File(dataDir, "apk_install_time.stamp");
         long recorded = readStampLong(stampFile);
+        boolean reinstallDetected = false;
         if (recorded > 0L && recorded != currentFirstInstall) {
             // App was uninstalled and re-installed! Purge any residual daemon logs/state.
             DiagLogger.purgeLogs();
+            PowerDiagRecorder.purgeAll();
             DiagLogger.logEvent("REINSTALL-DETECTED", "APK firstInstallTime changed ("
                     + recorded + " -> " + currentFirstInstall + "); service state reset.");
+            reinstallDetected = true;
         }
         if (recorded != currentFirstInstall) {
             writeStampLong(stampFile, currentFirstInstall);
         }
-        pmHelper.ensureLinkServiceStarted(SvcEditionConfig.APP_PACKAGE);
+        long nowElapsed = SystemClock.elapsedRealtime();
+        boolean clientRecentlySeen = lastClientIpcElapsedMs > 0L
+                && (nowElapsed - lastClientIpcElapsedMs) < CLIENT_ALIVE_GRACE_MS;
+        boolean startThrottleElapsed = lastStartServiceElapsedMs == 0L
+                || (nowElapsed - lastStartServiceElapsedMs) >= MIN_STARTSERVICE_INTERVAL_MS;
+        // Avoid forking /system/bin/am startservice every 8s once CarLinkService is already alive or in low-power standby
+        if (reinstallDetected || (!clientRecentlySeen && startThrottleElapsed && !directCar.isLowPowerStandby())) {
+            lastStartServiceElapsedMs = nowElapsed;
+            PowerDiagRecorder.record("DAEMON-STARTSVC", "am startservice CarLinkService (reinstall=" + reinstallDetected
+                    + " clientRecent=" + clientRecentlySeen + ")");
+            pmHelper.ensureLinkServiceStarted(SvcEditionConfig.APP_PACKAGE);
+        }
     }
 
     private void syncModApkIfNeededAsync() {
@@ -178,6 +200,8 @@ public final class ControlDaemon {
                     if (!running || !"1".equals(pmHelper.getSystemProp("sys.boot_completed", "0"))) {
                         return;
                     }
+                    PowerDiagRecorder.captureAidlCatalogOnce(directCar.getHscanLoaderForDiag());
+                    PowerDiagRecorder.captureMilestoneSnapshotAsync("daemon_boot", directCar.buildInternalDiagSummary());
                     pmHelper.ensurePackageEnabled(SvcEditionConfig.APP_PACKAGE);
                     int installed = pmHelper.getPackageVersionCode(SvcEditionConfig.APP_PACKAGE);
                     if (installed < SvcEditionConfig.EXPECTED_APP_VERSION_CODE) {
@@ -215,8 +239,27 @@ public final class ControlDaemon {
                         DiagLogger.logEvent("POLL-ERR", String.valueOf(t));
                     }
                     long now = SystemClock.elapsedRealtime();
-                    long targetInterval = (now - lastDemandElapsedMs) <= DEMAND_WINDOW_MS ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+                    long targetInterval;
+                    if (directCar.isPreparingOrSystemOff()) {
+                        targetInterval = SHUTDOWN_POLL_MS;
+                    } else if ((now - lastDemandElapsedMs) <= DEMAND_WINDOW_MS) {
+                        targetInterval = ACTIVE_POLL_MS;
+                    } else if (directCar.isLowPowerStandby()) {
+                        targetInterval = STANDBY_POLL_MS;
+                    } else {
+                        targetInterval = IDLE_POLL_MS;
+                    }
                     long wait = Math.max(100L, targetInterval - (now - start));
+                    Map<String, String> snapCopy;
+                    synchronized (snapLock) {
+                        snapCopy = new LinkedHashMap<String, String>(mergedValues);
+                    }
+                    PowerDiagRecorder.onPollTick(
+                            snapCopy,
+                            directCar.buildInternalDiagSummary(),
+                            wait,
+                            pmHelper,
+                            !directCar.isDisplayOrAccOff());
                     synchronized (pollWakeLock) {
                         if (!running) break;
                         try {
@@ -305,7 +348,8 @@ public final class ControlDaemon {
                 DiagLogger.logEvent("IPC-DENIED", "uid=" + peerUid + " expected=" + allowedUid);
                 return;
             }
-            client.setSoTimeout(5500);
+            client.setSoTimeout(25000);
+            lastClientIpcElapsedMs = SystemClock.elapsedRealtime();
             String reqLine = ProtocolFrames.readLineFrame(client.getInputStream());
             JSONObject resp = dispatchIpcRequest(reqLine);
             ProtocolFrames.writeLineFrame(client.getOutputStream(), resp.toString());
@@ -326,9 +370,12 @@ public final class ControlDaemon {
         JSONObject req = new JSONObject(rawLine);
         String op = req.optString("op", "vehicle");
         if ("vehicle".equals(op)) {
-            synchronized (pollWakeLock) {
-                lastDemandElapsedMs = SystemClock.elapsedRealtime();
-                pollWakeLock.notifyAll();
+            boolean demand = req.optBoolean("demand", true);
+            if (demand && !directCar.isPreparingOrSystemOff()) {
+                synchronized (pollWakeLock) {
+                    lastDemandElapsedMs = SystemClock.elapsedRealtime();
+                    pollWakeLock.notifyAll();
+                }
             }
             JSONObject snap = cachedVehicleJson;
             if (snap != null) return snap;
@@ -345,6 +392,30 @@ public final class ControlDaemon {
             info.put("btAllowed", isBluetoothControlAllowed());
             info.put("hardwareHint", buildHardwareHint());
             return info;
+        }
+        if ("client_log".equals(op)) {
+            String tag = req.optString("tag", "APP");
+            String detail = req.optString("detail", "");
+            PowerDiagRecorder.record("APP-" + tag, detail);
+            JSONObject ok = new JSONObject();
+            ok.put("ok", true);
+            return ok;
+        }
+        if ("export_diag".equals(op)) {
+            PowerDiagRecorder.ExportResult res = PowerDiagRecorder.exportDiagnosticsNow(directCar.buildInternalDiagSummary());
+            JSONObject out = new JSONObject();
+            out.put("ok", res.ok);
+            out.put("message", res.message);
+            out.put("path", res.path);
+            return out;
+        }
+        if ("fetch_diag".equals(op)) {
+            int maxChars = Math.max(32768, Math.min(220 * 1024, req.optInt("maxChars", 160 * 1024)));
+            String report = PowerDiagRecorder.buildCompactTextBundle(directCar.buildInternalDiagSummary(), maxChars, true);
+            JSONObject out = new JSONObject();
+            out.put("ok", true);
+            out.put("report", report);
+            return out;
         }
         if ("cmd".equals(op)) {
             final String action = req.optString("action", "").trim();
@@ -383,7 +454,11 @@ public final class ControlDaemon {
             reply = new DirectCarServiceBridge.CommandReply(false, "Timed out executing " + action);
         }
         synchronized (snapLock) {
-            for (String immKey : new String[] { "hv.utility_mode", "hv.utility_warn", "hv.ready", "conditioning.state" }) {
+            for (String immKey : new String[] {
+                    "hv.utility_mode", "hv.utility_warn", "hv.ready", "hv.ig3",
+                    "conditioning.state", "climate.on", "climate.fan_speed",
+                    "climate.front_defrost", "defogger", "wheel_heat"
+            }) {
                 String immVal = snap.get(immKey);
                 if (isNonEmptyReading(immVal)) {
                     directValues.put(immKey, immVal);
@@ -391,11 +466,13 @@ public final class ControlDaemon {
             }
             rebuildCachedJsonLocked();
         }
-        synchronized (pollWakeLock) {
-            lastDemandElapsedMs = SystemClock.elapsedRealtime();
-            pollWakeLock.notifyAll();
+        if (!directCar.isLowPowerStandby() && !directCar.isPreparingOrSystemOff()) {
+            synchronized (pollWakeLock) {
+                lastDemandElapsedMs = SystemClock.elapsedRealtime();
+                pollWakeLock.notifyAll();
+            }
         }
-        if (reply.ok && shouldShowCommandToast() && !"ui_silent".equals(source)) {
+        if (reply.ok && shouldShowCommandToast() && !"ui_silent".equals(source) && !directCar.isDisplayOrAccOff()) {
             pmHelper.showToast("Digital Control+: " + reply.message);
         }
         JSONObject out = new JSONObject();

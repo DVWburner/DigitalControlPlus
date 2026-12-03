@@ -9,7 +9,7 @@ public final class SvcEditionConfig {
     public static final String APP_PACKAGE = "com.gen5w.digitalcontrol";
     public static final String APK_REL_PATH = "app/Gen5WDigitalControl.apk";
     public static final String IPC_SOCKET_NAME = "gen5w_digitalctl_pub";
-    public static final int EXPECTED_APP_VERSION_CODE = 10;
+    public static final int EXPECTED_APP_VERSION_CODE = 14;
 
     private SvcEditionConfig() {}
 }

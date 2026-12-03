@@ -25,6 +25,10 @@ public final class RemoteEnvelope {
     public static final long COMMAND_TTL_MS = 5L * 60L * 1000L; // 5 minutes
     public static final long MAX_CLOCK_SKEW_MS = 90L * 1000L;   // 90s tolerance for NTP drift
 
+    public static final int AUTH_NONE = 0;
+    public static final int AUTH_PASSWORD_REQUIRED = 1;
+    public static final int AUTH_INVALID_PASSWORD = 2;
+
     private RemoteEnvelope() {}
 
     /**
@@ -269,5 +273,55 @@ public final class RemoteEnvelope {
         }
         if (s.isEmpty()) return "";
         return "https://" + s;
+    }
+
+    /**
+     * Parses GET /api/v1/health response JSON to determine whether a server is in Private Mode.
+     * Older 1.0.0 servers omitting requiresPassword default to false (Open Mode).
+     */
+    public static boolean parseHealthRequiresPassword(String healthJsonBody) {
+        if (healthJsonBody == null || healthJsonBody.trim().isEmpty()) return false;
+        try {
+            JSONObject j = new JSONObject(healthJsonBody);
+            if (j.optBoolean("requiresPassword", false)) return true;
+            String mode = j.optString("accessMode", "");
+            return "private".equalsIgnoreCase(mode.trim());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Classifies HTTP 401 responses from Digital Control+ Server into missing vs invalid password.
+     */
+    public static int classifyUnauthorizedError(int httpCode, String jsonBody, boolean hasSavedPassword) {
+        if (httpCode != 401) return AUTH_NONE;
+        if (jsonBody != null && !jsonBody.trim().isEmpty()) {
+            try {
+                JSONObject j = new JSONObject(jsonBody);
+                String code = j.optString("code", "").trim();
+                if ("SERVER_PASSWORD_REQUIRED".equalsIgnoreCase(code)) {
+                    return AUTH_PASSWORD_REQUIRED;
+                }
+                if ("INVALID_SERVER_PASSWORD".equalsIgnoreCase(code)) {
+                    return AUTH_INVALID_PASSWORD;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return hasSavedPassword ? AUTH_INVALID_PASSWORD : AUTH_PASSWORD_REQUIRED;
+    }
+
+    /**
+     * Returns the exact user-facing status string for 401 password states.
+     */
+    public static String formatAuthStatusSummary(int authState) {
+        if (authState == AUTH_PASSWORD_REQUIRED) {
+            return "Password Required \u2014 Tap to Enter Server Password";
+        }
+        if (authState == AUTH_INVALID_PASSWORD) {
+            return "Incorrect Server Password \u2014 Tap to Update";
+        }
+        return "";
     }
 }

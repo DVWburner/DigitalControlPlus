@@ -34,7 +34,8 @@ public final class DigitalControlHostTest {
         testCommandLogAndTpmsSensors();
         testUrlNormalizationAndBatteryPrecond();
         testSimpleJsonCodecRoundTrip();
-        System.out.println("ok  All 11 DigitalControlHostTest suites passed!");
+        testServerHealthAndUnauthorizedClassification();
+        System.out.println("ok  All 12 DigitalControlHostTest suites passed!");
     }
 
     private static void testKeyEncodingAndEcdsa() throws Exception {
@@ -359,6 +360,37 @@ public final class DigitalControlHostTest {
 
         JSONObject reparsed = new JSONObject(obj.toString());
         assertTrue("v".equals(reparsed.optJSONArray("arr").optJSONObject(0).getString("k")), "Nested array object roundtrip failed");
+    }
+
+    private static void testServerHealthAndUnauthorizedClassification() throws Exception {
+        String openHealth = "{\"ok\":true,\"product\":\"Digital Control+ Server\",\"version\":\"1.1.0\",\"accessMode\":\"open\",\"requiresPassword\":false}";
+        String privHealth = "{\"ok\":true,\"product\":\"Digital Control+ Server\",\"version\":\"1.1.0\",\"accessMode\":\"private\",\"requiresPassword\":true}";
+        String legacyHealth = "{\"ok\":true,\"service\":\"gen5w-digital-control-relay\",\"version\":\"1.0.0\"}";
+
+        assertTrue(!RemoteEnvelope.parseHealthRequiresPassword(openHealth), "Open server must not require password");
+        assertTrue(RemoteEnvelope.parseHealthRequiresPassword(privHealth), "Private server must require password");
+        assertTrue(!RemoteEnvelope.parseHealthRequiresPassword(legacyHealth), "Legacy 1.0 server omitting requiresPassword must default false");
+
+        String missingBody = "{\"ok\":false,\"code\":\"SERVER_PASSWORD_REQUIRED\",\"error\":\"This Digital Control+ Server is private.\"}";
+        String wrongBody = "{\"ok\":false,\"code\":\"INVALID_SERVER_PASSWORD\",\"error\":\"Incorrect Server Password.\"}";
+
+        assertTrue(RemoteEnvelope.classifyUnauthorizedError(200, missingBody, false) == RemoteEnvelope.AUTH_NONE,
+                "HTTP 200 must return AUTH_NONE");
+        assertTrue(RemoteEnvelope.classifyUnauthorizedError(401, missingBody, false) == RemoteEnvelope.AUTH_PASSWORD_REQUIRED,
+                "SERVER_PASSWORD_REQUIRED must map to AUTH_PASSWORD_REQUIRED");
+        assertTrue(RemoteEnvelope.classifyUnauthorizedError(401, wrongBody, true) == RemoteEnvelope.AUTH_INVALID_PASSWORD,
+                "INVALID_SERVER_PASSWORD must map to AUTH_INVALID_PASSWORD");
+        assertTrue(RemoteEnvelope.classifyUnauthorizedError(401, "{}", false) == RemoteEnvelope.AUTH_PASSWORD_REQUIRED,
+                "Fallback 401 without saved password must map to AUTH_PASSWORD_REQUIRED");
+        assertTrue(RemoteEnvelope.classifyUnauthorizedError(401, "{}", true) == RemoteEnvelope.AUTH_INVALID_PASSWORD,
+                "Fallback 401 with saved password must map to AUTH_INVALID_PASSWORD");
+
+        assertTrue("Password Required \u2014 Tap to Enter Server Password".equals(
+                RemoteEnvelope.formatAuthStatusSummary(RemoteEnvelope.AUTH_PASSWORD_REQUIRED)),
+                "Missing password status summary mismatch");
+        assertTrue("Incorrect Server Password \u2014 Tap to Update".equals(
+                RemoteEnvelope.formatAuthStatusSummary(RemoteEnvelope.AUTH_INVALID_PASSWORD)),
+                "Incorrect password status summary mismatch");
     }
 
     private static void assertTrue(boolean cond, String msg) {

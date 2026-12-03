@@ -34,10 +34,29 @@ public final class PhoneEditionBridge {
         }
     }
 
+    public static final class HealthCheckResult {
+        public final boolean reachable;
+        public final boolean requiresPassword;
+        public final String accessMode;
+        public final String error;
+
+        public HealthCheckResult(boolean reachable, boolean requiresPassword, String accessMode, String error) {
+            this.reachable = reachable;
+            this.requiresPassword = requiresPassword;
+            this.accessMode = accessMode == null ? "" : accessMode;
+            this.error = error == null ? "" : error;
+        }
+    }
+
+    public interface HealthCallback {
+        void onHealthChecked(HealthCheckResult result);
+    }
+
     public interface Listener {
         void onRemoteQueueChanged();
         void onRemoteTelemetryReceived(VehicleSnapshot snapshot);
         void onRemoteEventMessage(boolean ok, String message);
+        void onServerPasswordRequired(boolean isIncorrectPassword, String serverUrl);
     }
 
     public interface Controller {
@@ -45,6 +64,10 @@ public final class PhoneEditionBridge {
         void setRemoteFallbackActive(boolean enabled);
         boolean isCarWifiRecentlyOnline();
         long getLastCarWifiCheckInMs();
+        int getAuthErrorState();
+        boolean isKnownPrivateServer();
+        void notifyCredentialsUpdated();
+        void probeServerHealth(String serverUrl, HealthCallback callback);
         List<PendingRemoteItem> getPendingCommands();
         void enqueueRemoteCommand(String action, String arg, ClimateTheme theme, String displayLabel);
         void cancelRemoteCommand(String commandId);

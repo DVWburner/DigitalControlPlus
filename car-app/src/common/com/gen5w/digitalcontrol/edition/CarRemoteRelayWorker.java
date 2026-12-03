@@ -38,16 +38,31 @@ final class CarRemoteRelayWorker {
 
     private final Context appContext;
     private final TrustVault vault;
+    private final Runnable onStateChanged;
     private final Object wakeLock = new Object();
 
     private volatile boolean running = false;
+    private volatile boolean lowPowerStandby = false;
+    private volatile boolean systemShuttingDown = false;
     private volatile long lastSyncedTrustRevision = -1L;
-    private volatile String statusSummary = "Disabled (Bluetooth-only — no server configured)";
+    private volatile int authErrorState = RemoteEnvelope.AUTH_NONE;
+    private volatile String statusSummary = "Disabled (Bluetooth-only — pair your phone to sync automatically)";
     private int consecutiveNetFailures = 0;
+    private Boolean lastLoggedInternetRoute = null;
 
-    CarRemoteRelayWorker(Context context, TrustVault vault) {
+    CarRemoteRelayWorker(Context context, TrustVault vault, Runnable onStateChanged) {
         this.appContext = context.getApplicationContext();
         this.vault = vault;
+        this.onStateChanged = onStateChanged;
+    }
+
+    private void fireStateChanged() {
+        if (onStateChanged != null) {
+            try {
+                onStateChanged.run();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     void start() {
@@ -73,6 +88,7 @@ final class CarRemoteRelayWorker {
     void notifyTrustUpdated() {
         lastSyncedTrustRevision = -1L;
         consecutiveNetFailures = 0;
+        authErrorState = RemoteEnvelope.AUTH_NONE;
         synchronized (wakeLock) {
             wakeLock.notifyAll();
         }
@@ -89,22 +105,59 @@ final class CarRemoteRelayWorker {
         return statusSummary;
     }
 
+    int getAuthErrorState() {
+        return authErrorState;
+    }
+
+    static EditionConfig.HealthCheckResult probeServerHealth(String baseUrl) {
+        String norm = RemoteEnvelope.normalizeServerUrl(baseUrl);
+        if (norm.isEmpty()) {
+            return new EditionConfig.HealthCheckResult(false, false, "", "Empty URL");
+        }
+        try {
+            HttpReply rep = getPublicJson(norm + "/api/v1/health", 6000);
+            if (rep.code >= 200 && rep.code < 300 && rep.body != null) {
+                boolean reqPw = RemoteEnvelope.parseHealthRequiresPassword(rep.body);
+                String mode = reqPw ? "private" : "open";
+                try {
+                    JSONObject j = new JSONObject(rep.body);
+                    mode = j.optString("accessMode", mode);
+                } catch (Throwable ignored) {
+                }
+                return new EditionConfig.HealthCheckResult(true, reqPw, mode, "");
+            }
+            return new EditionConfig.HealthCheckResult(false, false, "", "HTTP " + rep.code);
+        } catch (Throwable t) {
+            return new EditionConfig.HealthCheckResult(false, false, "", t.getMessage());
+        }
+    }
+
     private void loop() {
         while (running) {
             long sleepMs = 6000L;
             try {
                 if (!vault.isRemoteServerConfigured()) {
-                    statusSummary = "Disabled (Bluetooth-only — specify an HTTPS server URL to enable)";
+                    authErrorState = RemoteEnvelope.AUTH_NONE;
+                    statusSummary = "Disabled (Bluetooth-only — syncs automatically from paired phone)";
                     sleepMs = 15000L;
                 } else if (!vault.isPinConfigured()) {
                     statusSummary = "Idle — Set car PIN first";
                     sleepMs = 10000L;
+                } else if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                    // Pause tight background retries on 401 so we never spam rate limits!
+                    statusSummary = RemoteEnvelope.formatAuthStatusSummary(authErrorState);
+                    sleepMs = 60000L;
                 } else {
                     List<TrustVault.TrustedPhone> paired = vault.listTrustedPhones();
+                    boolean hasRoute = hasCandidateInternetRoute();
+                    if (lastLoggedInternetRoute == null || lastLoggedInternetRoute.booleanValue() != hasRoute) {
+                        lastLoggedInternetRoute = Boolean.valueOf(hasRoute);
+                        DaemonClient.logClientEventAsync("RELAY-NET", "hasCandidateInternetRoute=" + hasRoute);
+                    }
                     if (paired.isEmpty()) {
                         statusSummary = "Idle — Pair a phone over BT first";
                         sleepMs = 10000L;
-                    } else if (!hasCandidateInternetRoute()) {
+                    } else if (!hasRoute) {
                         statusSummary = "Offline — Waiting for Wi-Fi / BT Hotspot";
                         sleepMs = 12000L;
                     } else {
@@ -115,13 +168,21 @@ final class CarRemoteRelayWorker {
                                 lastSyncedTrustRevision = curRev;
                             }
                         }
-                        boolean pollOk = pollAndExecuteCommands(baseUrl, paired);
-                        if (pollOk) {
-                            consecutiveNetFailures = 0;
-                            sleepMs = 3500L;
+                        if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                            sleepMs = 60000L;
                         } else {
-                            consecutiveNetFailures = Math.min(6, consecutiveNetFailures + 1);
-                            sleepMs = Math.min(60000L, 4000L * (1L << Math.min(4, consecutiveNetFailures)));
+                            boolean pollOk = pollAndExecuteCommands(baseUrl, paired);
+                            if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                                sleepMs = 60000L;
+                            } else if (systemShuttingDown) {
+                                sleepMs = 30000L;
+                            } else if (pollOk) {
+                                consecutiveNetFailures = 0;
+                                sleepMs = lowPowerStandby ? 12000L : 3500L;
+                            } else {
+                                consecutiveNetFailures = Math.min(6, consecutiveNetFailures + 1);
+                                sleepMs = Math.min(60000L, 4000L * (1L << Math.min(4, consecutiveNetFailures)));
+                            }
                         }
                     }
                 }
@@ -150,11 +211,36 @@ final class CarRemoteRelayWorker {
                     if (!nif.isUp() || nif.isLoopback()) continue;
                     String name = nif.getName();
                     if (name == null) continue;
-                    if (name.startsWith("wlan") || name.startsWith("bnep")
-                            || name.startsWith("eth") || name.startsWith("usb")
-                            || name.startsWith("rndis") || name.startsWith("bt-pan")) {
-                        if (nif.getInetAddresses().hasMoreElements()) {
+                    if (name.startsWith("wlan")) {
+                        // On Gen5W, wlan0 stays up as 192.168.0.1/24 (Wireless AA/CarPlay SoftAP) when Wi-Fi client is off.
+                        // Only treat wlan* as an internet route when it holds an actual client IPv4 address.
+                        boolean hasClientAddr = false;
+                        Enumeration<java.net.InetAddress> addrs = nif.getInetAddresses();
+                        while (addrs != null && addrs.hasMoreElements()) {
+                            java.net.InetAddress ia = addrs.nextElement();
+                            if (ia instanceof java.net.Inet4Address) {
+                                String host = ia.getHostAddress();
+                                if (host != null && !"192.168.0.1".equals(host) && !host.startsWith("169.254.")) {
+                                    hasClientAddr = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hasClientAddr) {
                             return true;
+                        }
+                    } else if (name.startsWith("bnep") || name.startsWith("eth")
+                            || name.startsWith("usb") || name.startsWith("rndis")
+                            || name.startsWith("bt-pan") || name.startsWith("rmnet")) {
+                        Enumeration<java.net.InetAddress> addrs = nif.getInetAddresses();
+                        while (addrs != null && addrs.hasMoreElements()) {
+                            java.net.InetAddress ia = addrs.nextElement();
+                            if (ia instanceof java.net.Inet4Address) {
+                                String host = ia.getHostAddress();
+                                if (host != null && !host.startsWith("169.254.")) {
+                                    return true;
+                                }
+                            }
                         }
                     }
                 }
@@ -166,12 +252,7 @@ final class CarRemoteRelayWorker {
             if (cm != null) {
                 NetworkInfo ni = cm.getActiveNetworkInfo();
                 if (ni != null && ni.isConnected()) {
-                    int type = ni.getType();
-                    if (type == ConnectivityManager.TYPE_WIFI
-                            || type == ConnectivityManager.TYPE_BLUETOOTH
-                            || type == ConnectivityManager.TYPE_ETHERNET) {
-                        return true;
-                    }
+                    return true;
                 }
             }
         } catch (Throwable ignored) {
@@ -209,11 +290,30 @@ final class CarRemoteRelayWorker {
             body.put("carSignature", carSig);
             body.put("authorizedPhones", phonesArr);
 
-            HttpReply rep = postJson(baseUrl + "/api/v1/cars/register", body, vault.getRemoteAccountToken(), 8000);
-            return rep.code >= 200 && rep.code < 300;
+            String pw = vault.getRemoteAccountToken();
+            HttpReply rep = postJson(baseUrl + "/api/v1/cars/register", body, pw, 8000);
+            if (rep.code == 401) {
+                handleUnauthorizedResponse(rep.body, !pw.isEmpty());
+                return false;
+            }
+            if (rep.code >= 200 && rep.code < 300) {
+                if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                    authErrorState = RemoteEnvelope.AUTH_NONE;
+                    fireStateChanged();
+                }
+                return true;
+            }
+            return false;
         } catch (Throwable ignored) {
             return false;
         }
+    }
+
+    private void handleUnauthorizedResponse(String respBody, boolean hasSavedPassword) {
+        int classified = RemoteEnvelope.classifyUnauthorizedError(401, respBody, hasSavedPassword);
+        authErrorState = classified;
+        statusSummary = RemoteEnvelope.formatAuthStatusSummary(classified);
+        fireStateChanged();
     }
 
     private boolean pollAndExecuteCommands(String baseUrl, List<TrustVault.TrustedPhone> paired) {
@@ -234,8 +334,25 @@ final class CarRemoteRelayWorker {
             pollBody.put("waitSeconds", 12);
             pollBody.put("carSignature", carSig);
 
-            JSONObject vehSnap = DaemonClient.queryVehicleJson();
+            JSONObject vehSnap = DaemonClient.queryVehicleJsonPassive();
             if (vehSnap != null && vehSnap.optBoolean("ok", false)) {
+                JSONObject vals = vehSnap.optJSONObject("values");
+                if (vals != null) {
+                    int accSt = vals.optInt("power.acc_status", 0);
+                    if (accSt == 7 || accSt == 255) {
+                        if (!systemShuttingDown) {
+                            DaemonClient.logClientEventAsync("RELAY-PAUSE", "Pausing relay poll: power.acc_status=" + accSt);
+                        }
+                        systemShuttingDown = true;
+                        statusSummary = "Paused — Head unit entering low-power sleep";
+                        return false;
+                    }
+                    systemShuttingDown = false;
+                    boolean ignOn = "1".equals(vals.optString("power.ign", "0"));
+                    boolean rdyOn = "1".equals(vals.optString("hv.ready", "0"));
+                    boolean climOn = "1".equals(vals.optString("climate.on", "0"));
+                    lowPowerStandby = (accSt != 0 && !ignOn && !rdyOn && !climOn);
+                }
                 String plainTelemetry = vehSnap.toString();
                 JSONObject encryptedByPhone = new JSONObject();
                 for (TrustVault.TrustedPhone tp : paired) {
@@ -259,19 +376,45 @@ final class CarRemoteRelayWorker {
                 pollBody.put("encryptedTelemetry", encryptedByPhone);
             }
 
-            HttpReply rep = postJson(baseUrl + "/api/v1/car/poll", pollBody, vault.getRemoteAccountToken(), READ_TIMEOUT_MS);
+            String pw = vault.getRemoteAccountToken();
+            DaemonClient.logClientEventAsync("RELAY-POLL-BEGIN", "url=" + baseUrl + " waitSec=12 lowPowerStandby=" + lowPowerStandby);
+            HttpReply rep = postJson(baseUrl + "/api/v1/car/poll", pollBody, pw, READ_TIMEOUT_MS);
             if (rep.code == 404) {
+                // Server-side CAR_NOT_REGISTERED cleanup recovery: immediately re-register and retry poll!
                 lastSyncedTrustRevision = -1L;
+                long rev = vault.getTrustRevision();
+                if (syncCarEnrollment(baseUrl, paired)) {
+                    lastSyncedTrustRevision = rev;
+                    long retryNow = System.currentTimeMillis();
+                    String retryNonce = CryptoBox.randomHex(12);
+                    String retrySig = CryptoBox.signEcdsaSha256B64(
+                            carPriv, RemoteEnvelope.buildCarPollCanonical(carId, retryNow, retryNonce));
+                    pollBody.put("timestampMs", retryNow);
+                    pollBody.put("nonce", retryNonce);
+                    pollBody.put("carSignature", retrySig);
+                    rep = postJson(baseUrl + "/api/v1/car/poll", pollBody, vault.getRemoteAccountToken(), READ_TIMEOUT_MS);
+                } else if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                    return false;
+                }
+            }
+            if (rep.code == 401) {
+                handleUnauthorizedResponse(rep.body, !pw.isEmpty());
+                return false;
             }
             if (rep.code < 200 || rep.code >= 300 || rep.body == null) {
                 statusSummary = "Server HTTP " + rep.code + " (" + baseUrl + ")";
                 return false;
             }
 
+            if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                authErrorState = RemoteEnvelope.AUTH_NONE;
+                fireStateChanged();
+            }
             JSONObject resp = new JSONObject(rep.body);
             JSONArray commands = resp.optJSONArray("commands");
             int count = commands == null ? 0 : commands.length();
             statusSummary = "Connected to " + baseUrl.replace("https://", "") + " (queue: " + count + ")";
+            DaemonClient.logClientEventAsync("RELAY-POLL-DONE", "http=" + rep.code + " cmds=" + count + " lowPowerStandby=" + lowPowerStandby);
 
             if (commands != null) {
                 for (int i = 0; i < count; i++) {
@@ -360,6 +503,28 @@ final class CarRemoteRelayWorker {
         }
     }
 
+    private static HttpReply getPublicJson(String httpsUrl, int readTimeoutMs) throws Exception {
+        if (httpsUrl == null || !httpsUrl.startsWith("https://")) {
+            throw new SecurityException("Refusing non-HTTPS URL");
+        }
+        HttpURLConnection conn = (HttpURLConnection) new URL(httpsUrl).openConnection();
+        try {
+            RemoteTlsHelper.configure(conn);
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(readTimeoutMs);
+            conn.setRequestMethod("GET");
+            conn.setDoInput(true);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "DigitalControlPlus-Car/1.1.1");
+            int code = conn.getResponseCode();
+            InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            return new HttpReply(code, readBoundedUtf8(is));
+        } finally {
+            conn.disconnect();
+        }
+    }
+
     private static HttpReply postJson(String httpsUrl, JSONObject payload, String bearerToken, int readTimeoutMs)
             throws Exception {
         if (httpsUrl == null || !httpsUrl.startsWith("https://")) {
@@ -376,7 +541,7 @@ final class CarRemoteRelayWorker {
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "Gen5WDigitalControlCar/1.0.3");
+            conn.setRequestProperty("User-Agent", "DigitalControlPlus-Car/1.1.1");
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
             }

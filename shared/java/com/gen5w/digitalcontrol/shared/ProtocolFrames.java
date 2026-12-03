@@ -34,7 +34,8 @@ public final class ProtocolFrames {
     // Bluetooth PAN (bnep0) local peer port (strictly bound to bnep* interface when active)
     public static final int BT_PAN_TCP_PORT = 45755;
 
-    public static final int MAX_FRAME_BYTES = 32768;
+    public static final int MAX_FRAME_BYTES = 524288;
+    public static final int MAX_BLE_FRAME_BYTES = 32768;
     // Default BLE ATT payload is 20 bytes on Android 4.4.2 when requestMtu (API 21) is unavailable!
     // Header is 2 bytes: [flags_and_msgId, seqIndex] + up to 18 payload bytes = 20 bytes exact!
     public static final int DEFAULT_BLE_MTU_PAYLOAD = 20;
@@ -86,7 +87,7 @@ public final class ProtocolFrames {
         int mtu = Math.max(20, maxPacketBytes);
         int sliceCap = mtu - 2;
         byte[] payload = jsonFrame.getBytes(CryptoBox.UTF8);
-        if (payload.length > MAX_FRAME_BYTES) {
+        if (payload.length > MAX_BLE_FRAME_BYTES) {
             throw new IllegalArgumentException("BLE frame too large: " + payload.length);
         }
         int totalChunks = Math.max(1, (payload.length + sliceCap - 1) / sliceCap);

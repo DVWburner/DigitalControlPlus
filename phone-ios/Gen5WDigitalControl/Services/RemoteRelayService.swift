@@ -1,18 +1,66 @@
 import Foundation
 
-/// Zero-Trust E2EE Remote Command Client for user-configured self-hosted servers.
+enum ServerAuthErrorState: Equatable {
+    case none
+    case passwordRequired
+    case invalidPassword
+
+    var statusSummary: String {
+        switch self {
+        case .none:
+            return ""
+        case .passwordRequired:
+            return "Password Required — Tap to Enter Server Password"
+        case .invalidPassword:
+            return "Incorrect Server Password — Tap to Update"
+        }
+    }
+}
+
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+/// Zero-Trust E2EE Remote Command Client for Digital Control+ Server.
 /// Stays completely idle (zero network requests) unless `vault.isRemoteServerConfigured` is true.
 @MainActor
 final class RemoteRelayService: ObservableObject {
     static let commandTtlMs: Int64 = 5 * 60 * 1000
     static let carWifiOnlineThresholdMs: Int64 = 60 * 1000
 
+    private static let urlSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.timeoutIntervalForResource = 15
+        return URLSession(configuration: cfg, delegate: NoRedirectSessionDelegate(), delegateQueue: nil)
+    }()
+
+    private struct RetryCommandIntent {
+        let action: String
+        let arg: String
+        let theme: ClimateThemeModel?
+        let label: String
+    }
+
     @Published var remoteFallbackEnabled: Bool = true
     @Published var pendingCommands: [PendingRemoteCommandItem] = []
     @Published var lastRemoteFeedback: String = ""
+    @Published var authErrorState: ServerAuthErrorState = .none
+    @Published var isKnownPrivateServer: Bool = false
+    @Published var passwordPromptServerUrl: String? = nil
+    @Published var passwordPromptIsIncorrectRetry: Bool = false
 
     private let vault: KeychainVault
     private var pollTask: Task<Void, Never>?
+    private var retryAfterPassword: RetryCommandIntent? = nil
 
     init(vault: KeychainVault) {
         self.vault = vault
@@ -42,6 +90,11 @@ final class RemoteRelayService: ObservableObject {
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self = self else { break }
+                if self.authErrorState != .none {
+                    // Pause tight background retries on 401 until user enters/updates password!
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
+                    continue
+                }
                 await self.pollOnce()
                 let hasActive = self.pendingCommands.contains {
                     $0.status == "QUEUED" && Int64(Date().timeIntervalSince1970 * 1000) < $0.expiresAtMs
@@ -54,6 +107,50 @@ final class RemoteRelayService: ObservableObject {
     func stopPolling() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    func notifyCredentialsUpdated() {
+        authErrorState = .none
+        passwordPromptServerUrl = nil
+        startPolling()
+        if let pending = retryAfterPassword, !vault.remoteAccountToken.isEmpty {
+            retryAfterPassword = nil
+            enqueueCommand(action: pending.action, arg: pending.arg, theme: pending.theme, label: pending.label)
+        }
+    }
+
+    func probeHealth(for rawUrl: String) async -> (reachable: Bool, requiresPassword: Bool) {
+        let norm = KeychainVault.normalizeServerUrl(rawUrl)
+        guard !norm.isEmpty else {
+            isKnownPrivateServer = false
+            authErrorState = .none
+            return (false, false)
+        }
+        do {
+            let (code, body) = try await sendRequest(
+                method: "GET",
+                urlStr: "\(norm)/api/v1/health",
+                jsonBody: nil,
+                phoneSigHeader: nil,
+                includeAuth: false
+            )
+            if (200..<300).contains(code),
+               let data = body.data(using: .utf8),
+               let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let reqPw = (json["requiresPassword"] as? Bool) == true
+                    || ((json["accessMode"] as? String)?.lowercased() == "private")
+                isKnownPrivateServer = reqPw
+                if reqPw && vault.serverPassword(forUrl: norm).isEmpty {
+                    authErrorState = .passwordRequired
+                } else if !reqPw {
+                    authErrorState = .none
+                }
+                return (true, reqPw)
+            }
+            return (false, false)
+        } catch {
+            return (false, false)
+        }
     }
 
     func enqueueCommand(action: String, arg: String = "", theme: ClimateThemeModel? = nil, label: String) {
@@ -123,13 +220,20 @@ final class RemoteRelayService: ObservableObject {
                     "clientHint": label
                 ]
 
+                let hasPw = !vault.remoteAccountToken.isEmpty
                 let (code, body) = try await sendRequest(
                     method: "POST",
                     urlStr: "\(baseUrl)/api/v1/commands",
                     jsonBody: outer,
                     phoneSigHeader: nil
                 )
+                if code == 401 {
+                    retryAfterPassword = RetryCommandIntent(action: action, arg: arg, theme: theme, label: label)
+                    handleUnauthorized(baseUrl: baseUrl, body: body, hasSavedPassword: hasPw, forcePrompt: true)
+                    return
+                }
                 if (200..<300).contains(code) {
+                    authErrorState = .none
                     vault.recordCommandSent(id: cmdId, label: label, transport: "REMOTE", sentAtMs: nowMs, expiresAtMs: expMs)
                     pendingCommands.insert(
                         PendingRemoteCommandItem(
@@ -167,7 +271,12 @@ final class RemoteRelayService: ObservableObject {
                     URLQueryItem(name: "ts", value: "\(nowMs)")
                 ]
                 guard let urlStr = comps?.url?.absoluteString else { return }
-                let (code, _) = try await sendRequest(method: "DELETE", urlStr: urlStr, jsonBody: nil, phoneSigHeader: sig)
+                let hasPw = !vault.remoteAccountToken.isEmpty
+                let (code, body) = try await sendRequest(method: "DELETE", urlStr: urlStr, jsonBody: nil, phoneSigHeader: sig)
+                if code == 401 {
+                    handleUnauthorized(baseUrl: baseUrl, body: body, hasSavedPassword: hasPw, forcePrompt: true)
+                    return
+                }
                 if (200..<300).contains(code) {
                     vault.updateCommandLogState(id: commandId, state: "CANCELED", nowMs: nowMs, detail: "Canceled by phone")
                     if let idx = pendingCommands.firstIndex(where: { $0.id == commandId }) {
@@ -202,11 +311,20 @@ final class RemoteRelayService: ObservableObject {
                 URLQueryItem(name: "ts", value: "\(nowMs)")
             ]
             guard let urlStr = comps?.url?.absoluteString else { return }
+            let baseUrl = vault.remoteServerUrl
+            let hasPw = !vault.remoteAccountToken.isEmpty
             let (code, bodyStr) = try await sendRequest(method: "GET", urlStr: urlStr, jsonBody: nil, phoneSigHeader: sig)
+            if code == 401 {
+                handleUnauthorized(baseUrl: baseUrl, body: bodyStr, hasSavedPassword: hasPw, forcePrompt: false)
+                return
+            }
             guard (200..<300).contains(code),
                   let data = bodyStr.data(using: .utf8),
                   let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
                 return
+            }
+            if authErrorState != .none {
+                authErrorState = .none
             }
             if let topSeen = (root["carLastSeenAtMs"] as? NSNumber)?.int64Value, topSeen > 0 {
                 vault.setLastCarRemoteCheckInMs(topSeen)
@@ -267,11 +385,33 @@ final class RemoteRelayService: ObservableObject {
         }
     }
 
+    private func handleUnauthorized(baseUrl: String, body: String, hasSavedPassword: Bool, forcePrompt: Bool) {
+        var classified: ServerAuthErrorState = hasSavedPassword ? .invalidPassword : .passwordRequired
+        if let data = body.data(using: .utf8),
+           let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let codeStr = (json["code"] as? String)?.uppercased() {
+            if codeStr == "SERVER_PASSWORD_REQUIRED" {
+                classified = .passwordRequired
+            } else if codeStr == "INVALID_SERVER_PASSWORD" {
+                classified = .invalidPassword
+            }
+        }
+        let changed = (authErrorState != classified)
+        isKnownPrivateServer = true
+        authErrorState = classified
+        lastRemoteFeedback = "⚠ \(classified.statusSummary)"
+        if forcePrompt || changed {
+            passwordPromptIsIncorrectRetry = (classified == .invalidPassword)
+            passwordPromptServerUrl = baseUrl
+        }
+    }
+
     private func sendRequest(
         method: String,
         urlStr: String,
         jsonBody: [String: Any]?,
-        phoneSigHeader: String?
+        phoneSigHeader: String?,
+        includeAuth: Bool = true
     ) async throws -> (Int, String) {
         guard urlStr.hasPrefix("https://"), let url = URL(string: urlStr) else {
             throw NSError(domain: "RemoteRelay", code: -1, userInfo: [NSLocalizedDescriptionKey: "HTTPS URL required"])
@@ -279,8 +419,8 @@ final class RemoteRelayService: ObservableObject {
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Gen5WDigitalControliOS/1.0.5", forHTTPHeaderField: "User-Agent")
-        if !vault.remoteAccountToken.isEmpty {
+        req.setValue("DigitalControlPlus-iOS/1.1.1", forHTTPHeaderField: "User-Agent")
+        if includeAuth && !vault.remoteAccountToken.isEmpty {
             req.setValue("Bearer \(vault.remoteAccountToken)", forHTTPHeaderField: "Authorization")
         }
         if let sig = phoneSigHeader, !sig.isEmpty {
@@ -290,8 +430,8 @@ final class RemoteRelayService: ObservableObject {
             req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await Self.urlSession.data(for: req)
         let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        return (httpCode, String(data: data.prefix(131072), encoding: .utf8) ?? "")
+        return (httpCode, String(data: data.prefix(262144), encoding: .utf8) ?? "")
     }
 }

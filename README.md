@@ -1,4 +1,4 @@
-# Digital Control+ (`gen5w.digitalcontrol`) — v1.1.0
+# Digital Control+ (`gen5w.digitalcontrol`) — v1.1.4
 
 > [!NOTE]
 > **AI-Generated Project Notice:** This entire project — including the Gen5W Android 4.4.2 head-unit application, root Binder/CAN service daemon, Android & iOS companion apps, cryptographic protocol, packaging scripts, and documentation — was **built with AI (Google Antigravity)**. Please review the source code and test carefully on your vehicle.
@@ -16,18 +16,18 @@
 
 **Digital Control+** is a **100% standalone NEMESIS package** — **no HMG-API installation required** (works whether HMG-API is installed, disabled, or uninstalled). It brings local encrypted **Bluetooth** companion phone controls, custom one-tap **AC Profiles**, **Ignition-Off Bluelink Remote Climate & Seat/Wheel Heating**, **EV Battery Preconditioning**, live vehicle & charging telemetry, and optional **Zero-Trust End-to-End Encrypted (E2EE) Wi-Fi Relay** control to Gen5W vehicles — with **zero paid subscriptions** and **no factory Digital Key hardware required**.
 
-Out of the box, **Digital Control+** runs in **100% local Bluetooth-only mode** (`DEFAULT_REMOTE_URL = ""`) with zero internet traffic. If you want remote Wi-Fi control when out of Bluetooth range (for example, while your car is parked on home/driveway Wi-Fi or a hotspot), you can connect it to your own self-hosted instance of [**Digital Connect+ Server**](https://github.com/DVWburner/DigitalConnectPlus-Server).
+Out of the box, **Digital Control+** runs in **100% local Bluetooth-only mode** (`DEFAULT_REMOTE_URL = ""`) with zero internet traffic. If you want remote Wi-Fi control when out of Bluetooth range (for example, while your car is parked on home/driveway Wi-Fi or a hotspot), you can connect it to an Open Community or Private instance of [**Digital Control+ Server**](https://github.com/DVWburner/DigitalConnectPlus-Server) — synced automatically to your car over Bluetooth.
 
 ---
 
-## Release Artifacts (`v1.1.0`)
+## Release Artifacts (`v1.1.3`)
 
 | Platform | File | Installation |
 |---|---|---|
-| **Gen5W Head Unit (USB Stick)** *(Android 4.4.2)* | `gen5w-digital-control-1.1.0-nemesis.zip` | Extract to the root of a FAT32 USB drive and plug into a **NEMESIS** (`xwtk/hmg_nemesis`) equipped Gen5W head unit (or install `gen5w-digital-control-1.1.0-nemesis-package.zip` in NEMESIS Manager). **No HMG-API required.** |
-| **Android Companion App** *(Android 7.0+)* | `DigitalControlPlus-Phone-1.1.0.apk` | Install directly on your Android phone (`v1` + `v2` signed). |
-| **iOS Companion App** *(iOS 16.0+)* | `DigitalControlPlus-1.1.0.ipa` | Unsigned Release `.ipa` — sideload onto your iPhone using **AltStore**, **SideStore**, or **Sideloadly**. |
-| **Self-Hosted E2EE Relay Server** *(Optional)* | [`DigitalConnectPlus-Server`](https://github.com/DVWburner/DigitalConnectPlus-Server) | Optional Windows Service + System Tray `.NET 10` Zero-Trust E2EE relay server for out-of-range Wi-Fi commands. |
+| **Gen5W Head Unit (USB Stick)** *(Android 4.4.2)* | `gen5w-digital-control-1.1.3-nemesis.zip` | Extract to the root of a FAT32 USB drive and plug into a **NEMESIS** (`xwtk/hmg_nemesis`) equipped Gen5W head unit (or install `gen5w-digital-control-1.1.3-nemesis-package.zip` in NEMESIS Manager). **No HMG-API required.** |
+| **Android Companion App** *(Android 7.0+)* | `DigitalControlPlus-Phone-1.1.3.apk` | Install directly on your Android phone (`v1` + `v2` signed). |
+| **iOS Companion App** *(iOS 16.0+)* | `DigitalControlPlus-1.1.3.ipa` | Unsigned Release `.ipa` — sideload onto your iPhone using **AltStore**, **SideStore**, or **Sideloadly**. |
+| **Digital Control+ Server** *(Optional)* | [`DigitalControl+ Server`](https://github.com/DVWburner/DigitalConnectPlus-Server) | Optional Open Community or Private password-protected `.NET 10` Zero-Trust E2EE relay server for out-of-range Wi-Fi commands. |
 
 ---
 
@@ -53,9 +53,10 @@ Out of the box, **Digital Control+** runs in **100% local Bluetooth-only mode** 
 - **Doors, Hatch, Windows, & Charge Port:** Direct `IBCMService` / `IVRService` / `IUSMService` controls for Lock/Unlock doors, Open/Close power tailgate, Open/Close EV charge port, and power windows (**Vent 25%**, **All 50%**, **All Up**, **All Down**, and individual front windows).
 - **Live Vehicle Sensors:** Last confirmation timestamp, Door Lock & Ajar status, Rear Hatch & Charge Door state, 4-corner **TPMS Tire Status**, HV SoC % (`0.5%` display resolution), HV SOH, Odometer, Estimated Range, Charging Power (`kW`) & Time Remaining, 12V Aux Battery %, and Outside Temperature.
 
-### 5. Optional Zero-Trust E2EE Wi-Fi Relay & Command Activity Log
-- Enter your self-hosted server domain (e.g., `remote.example.com` — `https://` is assumed automatically) on either the phone or car.
-- **100% Blind E2EE Relay:** Commands are encrypted on your phone to the car's `EC P-256` public key and signed by your phone's `EC P-256` private key (`SHA256withECDSA`). Even the relay server cannot read or forge commands.
+### 5. Automatic Bluetooth Sync & Zero-Trust E2EE Wi-Fi Relay (`Digital Control+ Server`)
+- Enter a **Digital Control+ Server** domain (e.g., `remote.example.com` — `https://` is assumed automatically) once on your phone or car — **Bluetooth syncs it automatically between your phone and car** with no account registration or bearer token setup.
+- **Open & Private Server Discovery:** Automatically checks `/api/v1/health` — connecting immediately with zero prompts on **Open Community Servers**, and prompting for a **Server Password** only when connecting to a **Private Server**.
+- **100% Blind E2EE Relay:** Commands are encrypted on your phone to the car's `EC P-256` public key and signed by your phone's `EC P-256` private key (`SHA256withECDSA`) + Car-signed `PairingGrant`. Even the relay server cannot read or forge commands.
 - **Live Check-In Presence & Activity Log:** Tracks the car's last Wi-Fi check-in (warning you concisely if the car appears offline while still letting you queue commands with a 5-minute TTL) and displays a clean log of **`<Command> sent`**, **`<Command> executed`**, or **`<Command> timed out`**.
 
 ### 6. Cross-Platform Security Key Backup (`.g5wkey` + Cloud OS Backup)

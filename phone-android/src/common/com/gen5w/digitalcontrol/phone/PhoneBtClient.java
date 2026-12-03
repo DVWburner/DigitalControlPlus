@@ -43,10 +43,15 @@ public final class PhoneBtClient {
         void onUntrustedByCar(String reason);
         void onTelemetryUpdated(VehicleSnapshot snapshot);
         void onCommandResult(boolean ok, String message);
+        void onRemoteServerSyncedFromCar(String remoteUrl, String remotePassword);
     }
 
     public interface CommandCallback {
         void onResult(boolean ok, String message);
+    }
+
+    public interface DiagnosticsCallback {
+        void onDiagnosticsReceived(boolean ok, String reportOrError);
     }
 
     private final PhoneStore store;
@@ -58,6 +63,7 @@ public final class PhoneBtClient {
     private volatile BluetoothServerSocket phoneRfcommServer;
     private volatile ActiveWire currentWire;
     private final Map<String, CommandCallback> pendingCallbacks = new ConcurrentHashMap<String, CommandCallback>();
+    private final Map<String, DiagnosticsCallback> pendingDiagCallbacks = new ConcurrentHashMap<String, DiagnosticsCallback>();
 
     public PhoneBtClient(PhoneStore store, Listener listener) {
         this.store = store;
@@ -173,6 +179,22 @@ public final class PhoneBtClient {
                 w.sendEncryptedRemoteServerConfig(remoteUrl, remoteAccountToken);
             }
         }, "phone-bt-remcfg");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    public void fetchCarDiagnostics(final DiagnosticsCallback cb) {
+        final ActiveWire w = currentWire;
+        if (!isConnected() || w == null) {
+            if (cb != null) cb.onDiagnosticsReceived(false, "Connect to your car over Bluetooth first (or plug a USB stick into the car).");
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                w.sendEncryptedDiagnosticsFetch(cb);
+            }
+        }, "phone-bt-diag");
         t.setDaemon(true);
         t.start();
     }
@@ -402,9 +424,12 @@ public final class PhoneBtClient {
             } else if ("pair_complete".equals(type)) {
                 long pairedAt = msg.optLong("pairedAtMs", System.currentTimeMillis());
                 String grantSig = msg.optString("pairingGrantSig", "");
-                String remUrl = msg.optString("remoteUrl", "");
+                String remUrl = msg.optString("remoteUrl", "").trim();
                 store.savePairedCar(carId, carName, peerBtAddress, carStaticPubB64, pairedAt, grantSig, remUrl);
                 connectedAndAuthenticated = true;
+                if (remUrl.isEmpty() && store.isRemoteServerConfigured()) {
+                    sendEncryptedRemoteServerConfig(store.getRemoteServerUrl(), store.getRemoteAccountToken());
+                }
                 postState(true, "Connected to " + carName + " via Bluetooth");
                 final String cName = carName;
                 uiHandler.post(new Runnable() {
@@ -446,6 +471,8 @@ public final class PhoneBtClient {
                 String carRemUrl = msg.optString("remoteUrl", "").trim();
                 if (carRemUrl.startsWith("https://") && !store.isRemoteServerConfigured()) {
                     store.setRemoteServerUrl(carRemUrl);
+                } else if (carRemUrl.isEmpty() && store.isRemoteServerConfigured()) {
+                    sendEncryptedRemoteServerConfig(store.getRemoteServerUrl(), store.getRemoteAccountToken());
                 }
                 connectedAndAuthenticated = true;
                 postState(true, "Connected to " + store.getPairedCarName() + " via Bluetooth");
@@ -482,6 +509,53 @@ public final class PhoneBtClient {
 
         private void handleDecryptedInner(JSONObject inner) {
             String op = inner.optString("op", "");
+            if ("remote_server_sync".equals(op)) {
+                final String carUrl = com.gen5w.digitalcontrol.shared.RemoteEnvelope.normalizeServerUrl(
+                        inner.optString("remoteUrl", ""));
+                final String carPw = inner.optString("remotePassword", "").trim();
+                boolean forceFromCar = inner.optBoolean("force", false);
+                String phoneUrl = store.getRemoteServerUrl();
+                String phonePw = store.getRemoteAccountToken();
+
+                if (forceFromCar) {
+                    store.setRemoteServerUrl(carUrl);
+                    if (!carUrl.isEmpty()) {
+                        store.setServerPasswordForUrl(carUrl, carPw);
+                    }
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            listener.onRemoteServerSyncedFromCar(carUrl, carPw);
+                        }
+                    });
+                } else if (carUrl.isEmpty() && !phoneUrl.isEmpty()) {
+                    sendEncryptedRemoteServerConfig(phoneUrl, phonePw);
+                } else if (!carUrl.isEmpty() && phoneUrl.isEmpty()) {
+                    store.setRemoteServerUrl(carUrl);
+                    if (!carPw.isEmpty()) {
+                        store.setServerPasswordForUrl(carUrl, carPw);
+                    }
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            listener.onRemoteServerSyncedFromCar(carUrl, carPw);
+                        }
+                    });
+                } else if (!carUrl.isEmpty() && carUrl.equals(phoneUrl)) {
+                    if (carPw.isEmpty() && !phonePw.isEmpty()) {
+                        sendEncryptedRemoteServerConfig(phoneUrl, phonePw);
+                    } else if (!carPw.isEmpty() && phonePw.isEmpty()) {
+                        store.setServerPasswordForUrl(carUrl, carPw);
+                        uiHandler.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                listener.onRemoteServerSyncedFromCar(carUrl, carPw);
+                            }
+                        });
+                    }
+                }
+                return;
+            }
             if ("telemetry".equals(op)) {
                 store.saveCachedVehicleJson(inner);
                 final VehicleSnapshot snap = VehicleSnapshot.fromJson(inner);
@@ -491,6 +565,19 @@ public final class PhoneBtClient {
                         listener.onTelemetryUpdated(snap);
                     }
                 });
+            } else if ("car_diagnostics_result".equals(op)) {
+                String reqId = inner.optString("reqId", "");
+                final boolean ok = inner.optBoolean("ok", false);
+                final String report = inner.optString("report", "");
+                final DiagnosticsCallback dcb = pendingDiagCallbacks.remove(reqId);
+                if (dcb != null) {
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            dcb.onDiagnosticsReceived(ok, report);
+                        }
+                    });
+                }
             } else if ("cmd_result".equals(op)) {
                 String reqId = inner.optString("reqId", "");
                 final boolean ok = inner.optBoolean("ok", false);
@@ -576,15 +663,43 @@ public final class PhoneBtClient {
             }
         }
 
+        synchronized void sendEncryptedDiagnosticsFetch(DiagnosticsCallback cb) {
+            String reqId = "diag_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+            try {
+                if (sessionKey64 == null || out == null || closed) {
+                    if (cb != null) cb.onDiagnosticsReceived(false, "Bluetooth disconnected");
+                    return;
+                }
+                if (cb != null) {
+                    pendingDiagCallbacks.put(reqId, cb);
+                }
+                JSONObject inner = new JSONObject();
+                inner.put("op", "fetch_car_diagnostics");
+                inner.put("reqId", reqId);
+
+                long s = txSeq++;
+                String frame = CryptoBox.encryptSessionFrame(sessionKey64, s, inner.toString());
+                JSONObject env = new JSONObject();
+                env.put("type", "enc");
+                env.put("frame", frame);
+                ProtocolFrames.writeLineFrame(out, env.toString());
+            } catch (Throwable t) {
+                pendingDiagCallbacks.remove(reqId);
+                if (cb != null) cb.onDiagnosticsReceived(false, "BT write error: " + t.getMessage());
+            }
+        }
+
         synchronized void sendEncryptedRemoteServerConfig(String remoteUrl, String remoteAccountToken) {
             try {
                 if (sessionKey64 == null || out == null || closed) return;
                 String reqId = "cfg_" + UUID.randomUUID().toString().replace("-", "").substring(0, 10);
+                String cleanPw = remoteAccountToken == null ? "" : remoteAccountToken;
                 JSONObject inner = new JSONObject();
                 inner.put("op", "configure_remote_server");
                 inner.put("reqId", reqId);
                 inner.put("remoteUrl", remoteUrl == null ? "" : remoteUrl);
-                inner.put("remoteAccountToken", remoteAccountToken == null ? "" : remoteAccountToken);
+                inner.put("remotePassword", cleanPw);
+                inner.put("remoteAccountToken", cleanPw);
 
                 long s = txSeq++;
                 String frame = CryptoBox.encryptSessionFrame(sessionKey64, s, inner.toString());

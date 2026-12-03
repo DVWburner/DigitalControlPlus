@@ -93,6 +93,8 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
     private TextView tvRemServer;
     private TextView tvRemStatus;
     private TextView tvRemCarId;
+    private TextView btnConfigureRemoteServer;
+    private int lastRemAuthState = -99;
     private LinearLayout remCfgBtnRow;
 
     private LinearLayout rightCol;
@@ -273,6 +275,7 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
         lastBtBadgePositive = -1;
         lastChgBadgePositive = -1;
         lastUnlockedVisual = null;
+        lastRemAuthState = -99;
         lastRightColSig = "";
         tvPairingModeBtn = null;
         lastPairingWinVisual = null;
@@ -515,10 +518,25 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
         quickCard.addView(qRow5);
 
         if (EditionConfig.REMOTE_ENABLED) {
-            LinearLayout remCard = makeCard("OPTIONAL SELF-HOSTED E2EE REMOTE SERVER");
+            LinearLayout remCard = makeCard("OPTIONAL DIGITAL CONTROL+ SERVER");
             leftCol.addView(remCard);
             tvRemServer = makeLabel("", 16f, 0xFF7DD3FC, true);
             tvRemStatus = makeLabel("", 14f, 0xFFCBD5E1, false);
+            tvRemStatus.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (linkService != null && linkService.getRemoteAuthErrorState() != RemoteEnvelope.AUTH_NONE) {
+                        final TrustVault curVault = linkService.getVault();
+                        final boolean isInvalid = linkService.getRemoteAuthErrorState() == RemoteEnvelope.AUTH_INVALID_PASSWORD;
+                        runWithPinGate(curVault, new Runnable() {
+                            @Override
+                            public void run() {
+                                showServerPasswordDialog(curVault, curVault.getRemoteServerUrl(), isInvalid);
+                            }
+                        });
+                    }
+                }
+            });
             tvRemCarId = makeLabel("", 13f, 0xFF94A3B8, false);
             remCard.addView(tvRemServer);
             remCard.addView(tvRemStatus);
@@ -526,23 +544,57 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
 
             remCfgBtnRow = makeRow();
             remCfgBtnRow.setPadding(0, 12, 0, 0);
-            TextView cfgBtn = makeActionButton("Configure Server / Account Token", 0xFF1E3A5F, 0xFF38BDF8);
-            cfgBtn.setOnClickListener(new View.OnClickListener() {
+            btnConfigureRemoteServer = makeActionButton("Configure Remote Server", 0xFF1E3A5F, 0xFF38BDF8);
+            btnConfigureRemoteServer.setOnClickListener(new View.OnClickListener() {
                 @Override
                 public void onClick(View v) {
                     if (linkService != null) {
                         final TrustVault curVault = linkService.getVault();
+                        final int authSt = linkService.getRemoteAuthErrorState();
                         runWithPinGate(curVault, new Runnable() {
                             @Override
                             public void run() {
-                                showRemoteConfigDialog(curVault);
+                                if (authSt != RemoteEnvelope.AUTH_NONE && curVault.isRemoteServerConfigured()) {
+                                    showServerPasswordDialog(
+                                            curVault,
+                                            curVault.getRemoteServerUrl(),
+                                            authSt == RemoteEnvelope.AUTH_INVALID_PASSWORD);
+                                } else {
+                                    showRemoteConfigDialog(curVault);
+                                }
                             }
                         });
                     }
                 }
             });
-            remCfgBtnRow.addView(cfgBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            remCfgBtnRow.addView(btnConfigureRemoteServer, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            View diagSp = new View(this);
+            remCfgBtnRow.addView(diagSp, new LinearLayout.LayoutParams(12, 1));
+
+            TextView btnExportDiag = makeActionButton("Export Diagnostics to USB", 0xFF065F46, 0xFF10B981);
+            btnExportDiag.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (linkService != null) {
+                        runWithPinGate(linkService.getVault(), new Runnable() {
+                            @Override
+                            public void run() {
+                                triggerManualUsbDiagnosticsExport();
+                            }
+                        });
+                    } else {
+                        triggerManualUsbDiagnosticsExport();
+                    }
+                }
+            });
+            remCfgBtnRow.addView(btnExportDiag, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             remCard.addView(remCfgBtnRow);
+
+            TextView usbAutoNote = makeLabel(
+                    "Auto-Logging ON: Plugging in any FAT32 USB stick automatically saves /DigitalControlLogs/ to USB.",
+                    13f, 0xFF6EE7B7, false);
+            usbAutoNote.setPadding(0, 4, 0, 0);
+            remCard.addView(usbAutoNote);
         }
 
         return shell;
@@ -609,11 +661,23 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
 
         if (EditionConfig.REMOTE_ENABLED && tvRemServer != null) {
             String cfgUrl = vault.getRemoteServerUrl();
+            int authSt = linkService.getRemoteAuthErrorState();
             setTextIfChanged(tvRemServer, cfgUrl.isEmpty()
-                    ? "Server: Not configured (Bluetooth-only mode)"
+                    ? "Server: Automatic via paired phone (Bluetooth-only right now)"
                     : ("Server: " + cfgUrl));
             setTextIfChanged(tvRemStatus, "Status: " + linkService.getRemoteStatusSummary());
             setTextIfChanged(tvRemCarId, "Car E2EE Relay ID: " + vault.getCarId());
+            if (lastRemAuthState != authSt) {
+                lastRemAuthState = authSt;
+                tvRemStatus.setTextColor(authSt == RemoteEnvelope.AUTH_NONE ? 0xFFCBD5E1 : 0xFFFBBF24);
+                if (btnConfigureRemoteServer != null) {
+                    setTextIfChanged(btnConfigureRemoteServer,
+                            authSt != RemoteEnvelope.AUTH_NONE ? "Enter Private Server Password" : "Configure Remote Server");
+                    stylePill(btnConfigureRemoteServer,
+                            authSt != RemoteEnvelope.AUTH_NONE ? 0xFF78350F : 0xFF1E3A5F,
+                            authSt != RemoteEnvelope.AUTH_NONE ? 0xFFF59E0B : 0xFF38BDF8);
+                }
+            }
         }
 
         updateRightColumn(vault, unlocked, forceRebuildRight);
@@ -918,36 +982,51 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(28, 20, 28, 12);
 
-        box.addView(makeLabel("Self-Hosted Server Domain or URL (https:// is added automatically; leave blank for Bluetooth-only):", 16f, 0xFFCBD5E1, true));
+        box.addView(makeLabel(
+                "Digital Control+ Server URL (https:// is added automatically; tip: configuring this on your phone syncs here automatically over Bluetooth!):",
+                16f, 0xFFCBD5E1, true));
         final EditText urlEdit = new EditText(this);
         urlEdit.setSingleLine(true);
         urlEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlEdit.setTextSize(TypedValue.COMPLEX_UNIT_PX, 20f);
-        urlEdit.setHint("your-server.example.com");
+        urlEdit.setHint("remote.example.com");
         urlEdit.setText(vault.getRemoteServerUrl());
         box.addView(urlEdit);
 
-        TextView tokHdr = makeLabel("Optional Server / Account Bearer Token:", 16f, 0xFFCBD5E1, true);
-        tokHdr.setPadding(0, 12, 0, 0);
-        box.addView(tokHdr);
-        final EditText tokEdit = new EditText(this);
-        tokEdit.setSingleLine(true);
-        tokEdit.setTextSize(TypedValue.COMPLEX_UNIT_PX, 20f);
-        tokEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        tokEdit.setText(vault.getRemoteAccountToken());
-        box.addView(tokEdit);
+        final AlertDialog[] holder = new AlertDialog[1];
+        if (vault.isRemoteServerConfigured()) {
+            TextView editPwBtn = makeActionButton("Change / Clear Server Password...", 0xFF091224, 0xFF334155);
+            LinearLayout.LayoutParams pwLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            pwLp.setMargins(0, 14, 0, 0);
+            editPwBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (holder[0] != null) holder[0].dismiss();
+                    String targetUrl = RemoteEnvelope.normalizeServerUrl(urlEdit.getText().toString());
+                    if (targetUrl.isEmpty()) targetUrl = vault.getRemoteServerUrl();
+                    showServerPasswordDialog(vault, targetUrl, false);
+                }
+            });
+            box.addView(editPwBtn, pwLp);
+        }
 
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Self-Hosted Remote Server")
+                .setTitle("Digital Control+ Server")
                 .setView(box)
-                .setPositiveButton("Save", new DialogInterface.OnClickListener() {
+                .setPositiveButton("Connect", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
-                        String normalized = RemoteEnvelope.normalizeServerUrl(urlEdit.getText().toString());
+                        final String normalized = RemoteEnvelope.normalizeServerUrl(urlEdit.getText().toString());
                         vault.setRemoteServerUrl(normalized);
-                        vault.setRemoteAccountToken(normalized.isEmpty() ? "" : tokEdit.getText().toString().trim());
-                        if (linkService != null) linkService.notifyTrustVaultChanged();
+                        if (linkService != null) {
+                            linkService.broadcastRemoteServerConfigToConnectedPhones();
+                            linkService.notifyTrustVaultChanged();
+                        }
                         render();
+                        if (!normalized.isEmpty()) {
+                            probeHealthAndPromptPasswordIfNeededAsync(vault, normalized);
+                        }
                     }
                 })
                 .setNegativeButton("Cancel", null);
@@ -956,13 +1035,122 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
                 @Override
                 public void onClick(DialogInterface dialog, int which) {
                     vault.setRemoteServerUrl("");
-                    vault.setRemoteAccountToken("");
-                    if (linkService != null) linkService.notifyTrustVaultChanged();
+                    if (linkService != null) {
+                        linkService.broadcastRemoteServerConfigToConnectedPhones();
+                        linkService.notifyTrustVaultChanged();
+                    }
+                    render();
+                }
+            });
+        }
+        holder[0] = b.create();
+        holder[0].show();
+    }
+
+    private void probeHealthAndPromptPasswordIfNeededAsync(final TrustVault vault, final String normalizedUrl) {
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final EditionConfig.HealthCheckResult hc = EditionConfig.probeServerHealth(normalizedUrl);
+                if (hc != null && hc.requiresPassword && vault.getServerPasswordForUrl(normalizedUrl).isEmpty()) {
+                    uiHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isFinishing()) {
+                                showServerPasswordDialog(vault, normalizedUrl, false);
+                            }
+                        }
+                    });
+                }
+            }
+        }, "digctl-car-health");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void showServerPasswordDialog(
+            final TrustVault vault,
+            final String serverUrl,
+            final boolean isIncorrectRetry) {
+        final String normUrl = RemoteEnvelope.normalizeServerUrl(serverUrl);
+        if (normUrl.isEmpty()) return;
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(28, 20, 28, 12);
+
+        box.addView(makeLabel(
+                isIncorrectRetry
+                        ? "Incorrect server password \u2014 please try again."
+                        : "This server requires a password to connect.",
+                17f, isIncorrectRetry ? 0xFFFCA5A5 : 0xFFCBD5E1, true));
+
+        TextView hostLbl = makeLabel(normUrl, 14f, 0xFF7DD3FC, false);
+        hostLbl.setPadding(0, 4, 0, 12);
+        box.addView(hostLbl);
+
+        final EditText pwEdit = new EditText(this);
+        pwEdit.setSingleLine(true);
+        pwEdit.setTextSize(TypedValue.COMPLEX_UNIT_PX, 20f);
+        pwEdit.setHint("Server Password");
+        pwEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwEdit.setText(vault.getServerPasswordForUrl(normUrl));
+        box.addView(pwEdit);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Private Server Password")
+                .setView(box)
+                .setPositiveButton("Connect", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String pw = pwEdit.getText().toString().trim();
+                        vault.setRemoteServerUrl(normUrl);
+                        vault.setServerPasswordForUrl(normUrl, pw);
+                        if (linkService != null) {
+                            linkService.broadcastRemoteServerConfigToConnectedPhones();
+                            linkService.notifyTrustVaultChanged();
+                        }
+                        render();
+                    }
+                })
+                .setNegativeButton("Cancel", null);
+        if (!vault.getServerPasswordForUrl(normUrl).isEmpty()) {
+            b.setNeutralButton("Clear Password", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    vault.setServerPasswordForUrl(normUrl, "");
+                    if (linkService != null) {
+                        linkService.broadcastRemoteServerConfigToConnectedPhones();
+                        linkService.notifyTrustVaultChanged();
+                    }
                     render();
                 }
             });
         }
         b.show();
+    }
+
+    private void triggerManualUsbDiagnosticsExport() {
+        Toast.makeText(this, "Capturing system & power diagnostics...", Toast.LENGTH_SHORT).show();
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final DaemonClient.CmdResult res = DaemonClient.exportDiagnosticsNow();
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isFinishing()) return;
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle(res.ok ? "Diagnostics Saved" : "Diagnostic Snapshot Saved")
+                                .setMessage(res.message)
+                                .setPositiveButton("OK", null)
+                                .show();
+                    }
+                });
+            }
+        }, "digctl-usb-export");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void confirmResetAllDialog() {

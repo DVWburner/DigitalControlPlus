@@ -117,11 +117,13 @@ final class BleCarTransport: NSObject, ObservableObject, CBPeripheralManagerDele
 
     func syncRemoteServerToCar(url: String, token: String) {
         guard isConnected, let key64 = sessionKey64 else { return }
+        let cleanPw = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let inner: [String: Any] = [
             "op": "configure_remote_server",
             "reqId": "cfg_" + CarCrypto.randomHex(5),
             "remoteUrl": url,
-            "remoteAccountToken": token
+            "remotePassword": cleanPw,
+            "remoteAccountToken": cleanPw
         ]
         guard let plainData = try? JSONSerialization.data(withJSONObject: inner),
               let plainStr = String(data: plainData, encoding: .utf8),
@@ -283,7 +285,7 @@ final class BleCarTransport: NSObject, ObservableObject, CBPeripheralManagerDele
         case "pair_complete":
             let pairedAt = (obj["pairedAtMs"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)
             let grantSig = obj["pairingGrantSig"] as? String ?? ""
-            let remUrl = obj["remoteUrl"] as? String ?? ""
+            let remUrl = (obj["remoteUrl"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             vault.savePairedCar(
                 carId: carId,
                 carName: carName,
@@ -295,6 +297,9 @@ final class BleCarTransport: NSObject, ObservableObject, CBPeripheralManagerDele
             forcePairingOnNextConnect = false
             pendingSas4Code = nil
             isConnected = true
+            if remUrl.isEmpty && vault.isRemoteServerConfigured {
+                syncRemoteServerToCar(url: vault.remoteServerUrl, token: vault.remoteAccountToken)
+            }
             statusMessage = "Connected to \(vault.pairedCarName) via Bluetooth"
             lastActionFeedback = "✓ Paired with \(vault.pairedCarName)"
 
@@ -330,10 +335,12 @@ final class BleCarTransport: NSObject, ObservableObject, CBPeripheralManagerDele
             }
 
         case "auth_ok":
-            if let carRemUrl = obj["remoteUrl"] as? String,
-               carRemUrl.hasPrefix("https://"),
-               !vault.isRemoteServerConfigured {
-                vault.setRemoteSettings(url: carRemUrl, token: vault.remoteAccountToken)
+            let carRemUrl = ((obj["remoteUrl"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if carRemUrl.hasPrefix("https://") && !vault.isRemoteServerConfigured {
+                vault.setRemoteUrlOnly(carRemUrl)
+            } else if carRemUrl.isEmpty && vault.isRemoteServerConfigured {
+                isConnected = true
+                syncRemoteServerToCar(url: vault.remoteServerUrl, token: vault.remoteAccountToken)
             }
             isConnected = true
             statusMessage = "Connected to \(vault.pairedCarName) via Bluetooth"
@@ -370,6 +377,28 @@ final class BleCarTransport: NSObject, ObservableObject, CBPeripheralManagerDele
 
     private func handleDecryptedInner(_ inner: [String: Any]) {
         let op = inner["op"] as? String ?? ""
+        if op == "remote_server_sync" {
+            let carUrl = KeychainVault.normalizeServerUrl((inner["remoteUrl"] as? String) ?? "")
+            let carPw = ((inner["remotePassword"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let forceFromCar = (inner["force"] as? Bool) ?? false
+            let phoneUrl = vault.remoteServerUrl
+            let phonePw = vault.remoteAccountToken
+
+            if forceFromCar {
+                vault.setRemoteSettings(url: carUrl, token: carPw)
+            } else if carUrl.isEmpty && !phoneUrl.isEmpty {
+                syncRemoteServerToCar(url: phoneUrl, token: phonePw)
+            } else if !carUrl.isEmpty && phoneUrl.isEmpty {
+                vault.setRemoteSettings(url: carUrl, token: carPw)
+            } else if !carUrl.isEmpty && carUrl == phoneUrl {
+                if carPw.isEmpty && !phonePw.isEmpty {
+                    syncRemoteServerToCar(url: phoneUrl, token: phonePw)
+                } else if !carPw.isEmpty && phonePw.isEmpty {
+                    vault.setServerPassword(carPw, forUrl: carUrl)
+                }
+            }
+            return
+        }
         if op == "telemetry" {
             let vals = (inner["values"] as? [String: String]) ?? [:]
             let ts = (inner["updatedMs"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970 * 1000)

@@ -43,6 +43,23 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
     private volatile boolean remoteFallbackActive = true;
     private volatile boolean polling = false;
     private volatile long lastCarCheckInMs = 0L;
+    private volatile int authErrorState = RemoteEnvelope.AUTH_NONE;
+    private volatile boolean knownPrivateServer = false;
+    private volatile PendingRetryCommand retryAfterPassword = null;
+
+    private static final class PendingRetryCommand {
+        final String action;
+        final String arg;
+        final ClimateTheme theme;
+        final String displayLabel;
+
+        PendingRetryCommand(String action, String arg, ClimateTheme theme, String displayLabel) {
+            this.action = action;
+            this.arg = arg;
+            this.theme = theme;
+            this.displayLabel = displayLabel;
+        }
+    }
 
     PhoneRemoteClient(PhoneStore store, PhoneEditionBridge.Listener listener) {
         this.store = store;
@@ -84,6 +101,82 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
     public long getLastCarWifiCheckInMs() {
         long mem = lastCarCheckInMs;
         return mem > 0L ? mem : store.getLastCarRemoteCheckInMs();
+    }
+
+    @Override
+    public int getAuthErrorState() {
+        return authErrorState;
+    }
+
+    @Override
+    public boolean isKnownPrivateServer() {
+        return knownPrivateServer;
+    }
+
+    @Override
+    public void notifyCredentialsUpdated() {
+        authErrorState = RemoteEnvelope.AUTH_NONE;
+        notifyQueueChanged();
+        startPollingIfNeeded();
+        final PendingRetryCommand pending = retryAfterPassword;
+        if (pending != null && !store.getRemoteAccountToken().isEmpty()) {
+            retryAfterPassword = null;
+            enqueueRemoteCommand(pending.action, pending.arg, pending.theme, pending.displayLabel);
+        }
+    }
+
+    @Override
+    public void probeServerHealth(final String serverUrl, final PhoneEditionBridge.HealthCallback callback) {
+        final String norm = RemoteEnvelope.normalizeServerUrl(serverUrl);
+        if (norm.isEmpty()) {
+            knownPrivateServer = false;
+            authErrorState = RemoteEnvelope.AUTH_NONE;
+            if (callback != null) {
+                callback.onHealthChecked(new PhoneEditionBridge.HealthCheckResult(false, false, "", "Empty URL"));
+            }
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                PhoneEditionBridge.HealthCheckResult res;
+                try {
+                    HttpReply rep = sendHttp("GET", norm + "/api/v1/health", null, null, null);
+                    if (rep.code >= 200 && rep.code < 300 && rep.body != null) {
+                        boolean reqPw = RemoteEnvelope.parseHealthRequiresPassword(rep.body);
+                        knownPrivateServer = reqPw;
+                        String mode = reqPw ? "private" : "open";
+                        try {
+                            JSONObject j = new JSONObject(rep.body);
+                            mode = j.optString("accessMode", mode);
+                        } catch (Throwable ignored) {
+                        }
+                        if (reqPw && store.getServerPasswordForUrl(norm).isEmpty()) {
+                            authErrorState = RemoteEnvelope.AUTH_PASSWORD_REQUIRED;
+                        } else if (!reqPw) {
+                            authErrorState = RemoteEnvelope.AUTH_NONE;
+                        }
+                        res = new PhoneEditionBridge.HealthCheckResult(true, reqPw, mode, "");
+                    } else {
+                        res = new PhoneEditionBridge.HealthCheckResult(false, false, "", "HTTP " + rep.code);
+                    }
+                } catch (Throwable e) {
+                    res = new PhoneEditionBridge.HealthCheckResult(false, false, "", e.getMessage());
+                }
+                final PhoneEditionBridge.HealthCheckResult finalRes = res;
+                uiHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        listener.onRemoteQueueChanged();
+                        if (callback != null) {
+                            callback.onHealthChecked(finalRes);
+                        }
+                    }
+                });
+            }
+        }, "phone-rem-health");
+        t.setDaemon(true);
+        t.start();
     }
 
     @Override
@@ -144,9 +237,18 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
 
                     String cmdId = env.getString("commandId");
                     long expMs = env.getLong("expiresAtMs");
+                    String pw = store.getRemoteAccountToken();
 
-                    HttpReply rep = sendHttp("POST", baseUrl + "/api/v1/commands", env, store.getRemoteAccountToken(), null);
+                    HttpReply rep = sendHttp("POST", baseUrl + "/api/v1/commands", env, pw, null);
+                    if (rep.code == 401) {
+                        retryAfterPassword = new PendingRetryCommand(action, arg, theme, displayLabel);
+                        handleUnauthorized(baseUrl, rep.body, !pw.isEmpty(), true);
+                        return;
+                    }
                     if (rep.code >= 200 && rep.code < 300) {
+                        if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                            authErrorState = RemoteEnvelope.AUTH_NONE;
+                        }
                         store.recordCommandSent(cmdId, displayLabel, "REMOTE", now, expMs);
                         items.add(0, new PhoneEditionBridge.PendingRemoteItem(
                                 cmdId, displayLabel, "QUEUED", expMs, "Waiting for car Wi-Fi..."));
@@ -188,7 +290,12 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
                             + "&phoneId=" + URLEncoder.encode(phoneId, "UTF-8")
                             + "&ts=" + now;
 
-                    HttpReply rep = sendHttp("DELETE", url, null, store.getRemoteAccountToken(), sig);
+                    String pw = store.getRemoteAccountToken();
+                    HttpReply rep = sendHttp("DELETE", url, null, pw, sig);
+                    if (rep.code == 401) {
+                        handleUnauthorized(baseUrl, rep.body, !pw.isEmpty(), true);
+                        return;
+                    }
                     if (rep.code >= 200 && rep.code < 300) {
                         store.updateCommandLogState(commandId, CommandLogEntry.STATE_CANCELED, System.currentTimeMillis(), "Canceled by phone");
                         updateLocalItemStatus(commandId, "CANCELED", "Canceled by phone");
@@ -213,6 +320,15 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
             @Override
             public void run() {
                 while (polling && store.isCarPaired() && store.isRemoteServerConfigured()) {
+                    if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                        // Pause tight background retries on 401 until user enters/updates password!
+                        try {
+                            Thread.sleep(10000L);
+                        } catch (InterruptedException ignored) {
+                            break;
+                        }
+                        continue;
+                    }
                     pollServerStatusOnce();
                     try {
                         Thread.sleep(hasActiveQueuedItem() ? 3000L : 8000L);
@@ -254,12 +370,21 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
                     + "&phoneId=" + URLEncoder.encode(phoneId, "UTF-8")
                     + "&ts=" + now;
 
-            HttpReply rep = sendHttp("GET", url, null, store.getRemoteAccountToken(), sig);
+            String pw = store.getRemoteAccountToken();
+            HttpReply rep = sendHttp("GET", url, null, pw, sig);
+            if (rep.code == 401) {
+                handleUnauthorized(baseUrl, rep.body, !pw.isEmpty(), false);
+                return;
+            }
             if (rep.code < 200 || rep.code >= 300 || rep.body == null || rep.body.isEmpty()) {
                 return;
             }
-            JSONObject root = new JSONObject(rep.body);
             boolean uiNeedsUpdate = false;
+            if (authErrorState != RemoteEnvelope.AUTH_NONE) {
+                authErrorState = RemoteEnvelope.AUTH_NONE;
+                uiNeedsUpdate = true;
+            }
+            JSONObject root = new JSONObject(rep.body);
 
             long topSeen = root.optLong("carLastSeenAtMs", 0L);
             if (topSeen > lastCarCheckInMs) {
@@ -389,6 +514,29 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
         });
     }
 
+    private void handleUnauthorized(
+            final String baseUrl,
+            String respBody,
+            boolean hasSavedPassword,
+            boolean forcePrompt) {
+        final int classified = RemoteEnvelope.classifyUnauthorizedError(401, respBody, hasSavedPassword);
+        final boolean changed = (authErrorState != classified);
+        knownPrivateServer = true;
+        authErrorState = classified;
+        uiHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                listener.onRemoteQueueChanged();
+                listener.onRemoteEventMessage(false, RemoteEnvelope.formatAuthStatusSummary(classified));
+                if (forcePrompt || changed) {
+                    listener.onServerPasswordRequired(
+                            classified == RemoteEnvelope.AUTH_INVALID_PASSWORD,
+                            baseUrl);
+                }
+            }
+        });
+    }
+
     private void postMessage(final boolean ok, final String msg) {
         uiHandler.post(new Runnable() {
             @Override
@@ -436,7 +584,7 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
             conn.setRequestMethod(method);
             conn.setDoInput(true);
             conn.setRequestProperty("Accept", "application/json");
-            conn.setRequestProperty("User-Agent", "Gen5WDigitalControlPhone/1.0.5");
+            conn.setRequestProperty("User-Agent", "DigitalControlPlus-Phone/1.1.1");
             if (bearerToken != null && !bearerToken.isEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
             }

@@ -143,6 +143,7 @@ public final class CarLinkService extends Service {
     private volatile String boundBnepIp = "";
 
     private volatile boolean bleScanning = false;
+    private volatile int micomAccStatus = 0; // 0=ACCON, 1=LOGICON, 2=ADM, 7=PRESYSTEMOFF, 255=OFF
     private final Map<String, Long> recentOutboundAttemptMs = new LinkedHashMap<String, Long>();
 
     private volatile long pairingWindowUntilMs = 0L;
@@ -154,7 +155,22 @@ public final class CarLinkService extends Service {
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
             String act = intent.getAction();
-            if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(act)) {
+            if ("com.hkmc.intent.action.ACTION_ACC_STATUS_CHANGED".equals(act)) {
+                int newAcc = intent.getIntExtra("android.ibox.mode.EXTRA_ACC_STATUS", 0);
+                micomAccStatus = newAcc;
+                DaemonClient.logClientEventAsync("ACC-INTENT", "ACTION_ACC_STATUS_CHANGED newAcc=" + newAcc);
+                if (newAcc != 0 && newAcc != 2) {
+                    stopBleScanSafe();
+                }
+                notifyUiChanged();
+            } else if (Intent.ACTION_SHUTDOWN.equals(act)) {
+                micomAccStatus = 0xFF;
+                DaemonClient.logClientEventAsync("SHUTDOWN-INTENT", "Intent.ACTION_SHUTDOWN received");
+                stopBleScanSafe();
+                if (remoteBridge != null) {
+                    remoteBridge.stop();
+                }
+            } else if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(act)) {
                 BluetoothDevice dev = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                 if (dev != null) {
                     attemptOutboundConnectToPhoneAsync(dev, false);
@@ -164,7 +180,8 @@ public final class CarLinkService extends Service {
                     || BluetoothAdapter.ACTION_STATE_CHANGED.equals(act)) {
                 notifyUiChanged();
             } else if ("android.net.conn.CONNECTIVITY_CHANGE".equals(act)) {
-                if (remoteBridge != null) {
+                DaemonClient.logClientEventAsync("NET-INTENT", "CONNECTIVITY_CHANGE micomAccStatus=" + micomAccStatus);
+                if (remoteBridge != null && micomAccStatus != 7 && micomAccStatus != 0xFF) {
                     remoteBridge.notifyConnectivityChanged();
                 }
                 notifyUiChanged();
@@ -208,7 +225,12 @@ public final class CarLinkService extends Service {
         startBnepPanAcceptLoop();
         startLiveTelemetryBroadcastLoop();
 
-        remoteBridge = EditionConfig.startRemoteBridgeIfEnabled(this, vault);
+        remoteBridge = EditionConfig.startRemoteBridgeIfEnabled(this, vault, new Runnable() {
+            @Override
+            public void run() {
+                notifyUiChanged();
+            }
+        });
     }
 
     @Override
@@ -277,6 +299,18 @@ public final class CarLinkService extends Service {
 
     public String getRemoteStatusSummary() {
         return remoteBridge == null ? "Disabled" : remoteBridge.getStatusSummary();
+    }
+
+    public int getRemoteAuthErrorState() {
+        return remoteBridge == null ? 0 : remoteBridge.getAuthErrorState();
+    }
+
+    public void broadcastRemoteServerConfigToConnectedPhones() {
+        for (ProtocolSession s : activeSessions) {
+            if (s.authenticated && !s.closed) {
+                s.pushEncryptedRemoteServerSync(true);
+            }
+        }
     }
 
     public String getLastActivityNote() {
@@ -515,7 +549,12 @@ public final class CarLinkService extends Service {
         f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
         f.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
         f.addAction("android.net.conn.CONNECTIVITY_CHANGE");
-        registerReceiver(btAndNetReceiver, f);
+        f.addAction("com.hkmc.intent.action.ACTION_ACC_STATUS_CHANGED");
+        f.addAction(Intent.ACTION_SHUTDOWN);
+        Intent stickyAcc = registerReceiver(btAndNetReceiver, f);
+        if (stickyAcc != null && "com.hkmc.intent.action.ACTION_ACC_STATUS_CHANGED".equals(stickyAcc.getAction())) {
+            micomAccStatus = stickyAcc.getIntExtra("android.ibox.mode.EXTRA_ACC_STATUS", 0);
+        }
     }
 
     // ---- 1. Classic Bluetooth RFCOMM Server & Outbound Client ----
@@ -666,8 +705,9 @@ public final class CarLinkService extends Service {
             public void run() {
                 while (running) {
                     BluetoothAdapter ba = BluetoothAdapter.getDefaultAdapter();
+                    boolean cabinAwake = (micomAccStatus == 0 || micomAccStatus == 2);
                     boolean wantScan = ba != null && ba.isEnabled() && vault.isPinConfigured()
-                            && (isPairingWindowOpen() || !vault.listTrustedPhones().isEmpty());
+                            && (isPairingWindowOpen() || (cabinAwake && !vault.listTrustedPhones().isEmpty()));
                     if (wantScan) {
                         startBleScanSafe(ba);
                         sleepQuiet(4000L);
@@ -1208,6 +1248,7 @@ public final class CarLinkService extends Service {
             done.put("pairingGrantSig", tp.pairingGrantSigB64);
             done.put("remoteUrl", EditionConfig.REMOTE_ENABLED ? vault.getRemoteServerUrl() : "");
             channel.sendFrame(done.toString());
+            pushEncryptedRemoteServerSync(false);
 
             lastActivityNote = "Paired & connected: " + peerPhoneName;
             if (remoteBridge != null) {
@@ -1290,6 +1331,7 @@ public final class CarLinkService extends Service {
             ok.put("type", "auth_ok");
             ok.put("remoteUrl", vault.getRemoteServerUrl());
             channel.sendFrame(ok.toString());
+            pushEncryptedRemoteServerSync(false);
 
             JSONObject snap = DaemonClient.queryVehicleJson();
             if (snap != null) {
@@ -1318,14 +1360,30 @@ public final class CarLinkService extends Service {
                 return;
             }
 
+            if ("fetch_car_diagnostics".equals(op)) {
+                int cap = "Bluetooth LE".equals(channel.getTransportLabel()) ? 3000 : 180000;
+                String report = DaemonClient.fetchDiagnosticReport(cap);
+                JSONObject reply = new JSONObject();
+                reply.put("op", "car_diagnostics_result");
+                reply.put("reqId", reqId);
+                reply.put("ok", report != null && !report.isEmpty());
+                reply.put("report", report == null ? "Failed reading diagnostic bundle from ControlDaemon" : report);
+                sendEncryptedInner(reply);
+                return;
+            }
+
             if ("configure_remote_server".equals(op)) {
                 String newUrl = inner.optString("remoteUrl", "").trim();
-                String newTok = inner.optString("remoteAccountToken", "").trim();
+                String newTok = inner.has("remotePassword")
+                        ? inner.optString("remotePassword", "").trim()
+                        : inner.optString("remoteAccountToken", "").trim();
                 boolean okCfg = newUrl.isEmpty() || newUrl.startsWith("https://");
                 String msgCfg;
                 if (okCfg) {
                     vault.setRemoteServerUrl(newUrl);
-                    vault.setRemoteAccountToken(newTok);
+                    if (!newUrl.isEmpty()) {
+                        vault.setServerPasswordForUrl(newUrl, newTok);
+                    }
                     notifyTrustVaultChanged();
                     msgCfg = newUrl.isEmpty()
                             ? "Cleared remote server on car (Bluetooth-only mode)"
@@ -1365,6 +1423,19 @@ public final class CarLinkService extends Service {
                     reply.put("values", res.values);
                 }
                 sendEncryptedInner(reply);
+            }
+        }
+
+        synchronized void pushEncryptedRemoteServerSync(boolean forceOverwritePhone) {
+            if (!authenticated || closed || sessionKey64 == null || !EditionConfig.REMOTE_ENABLED) return;
+            try {
+                JSONObject payload = new JSONObject();
+                payload.put("op", "remote_server_sync");
+                payload.put("remoteUrl", vault.getRemoteServerUrl());
+                payload.put("remotePassword", vault.getRemoteAccountToken());
+                payload.put("force", forceOverwritePhone);
+                sendEncryptedInner(payload);
+            } catch (Throwable ignored) {
             }
         }
 

@@ -6,7 +6,6 @@ struct PairingSheetView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var remoteUrlDraft: String = ""
-    @State private var remoteTokenDraft: String = ""
 
     var body: some View {
         NavigationStack {
@@ -45,19 +44,14 @@ struct PairingSheetView: View {
                 }
 
                 Section {
-                    TextField("https://your-server.example.com", text: $remoteUrlDraft)
+                    TextField("remote.example.com", text: $remoteUrlDraft)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 
-                    SecureField("Optional Server / Account Bearer Token", text: $remoteTokenDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button(bt.isConnected ? "Save & Sync Server to Car" : "Save Remote Server") {
-                        let clean = remoteUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let tok = clean.isEmpty ? "" : remoteTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        vault.setRemoteSettings(url: clean, token: tok)
+                    Button(bt.isConnected ? "Connect & Sync Server to Car" : "Save Remote Server") {
+                        let clean = KeychainVault.normalizeServerUrl(remoteUrlDraft)
+                        vault.setRemoteUrlOnly(clean)
                         if bt.isConnected {
                             bt.syncRemoteServerToCar(url: vault.remoteServerUrl, token: vault.remoteAccountToken)
                         }
@@ -66,7 +60,7 @@ struct PairingSheetView: View {
 
                     if vault.isRemoteServerConfigured {
                         Button("Disable Remote Server (BT Only)", role: .destructive) {
-                            vault.setRemoteSettings(url: "", token: "")
+                            vault.setRemoteUrlOnly("")
                             if bt.isConnected {
                                 bt.syncRemoteServerToCar(url: "", token: "")
                             }
@@ -74,9 +68,9 @@ struct PairingSheetView: View {
                         }
                     }
                 } header: {
-                    Text("Optional Self-Hosted Remote Server (HTTPS)")
+                    Text("Digital Control+ Server (HTTPS)")
                 } footer: {
-                    Text("Leave blank for Bluetooth-only mode, or specify your own self-hosted HTTPS car relay server.")
+                    Text("Specify a Digital Control+ Server URL to enable out-of-range Wi-Fi commands (syncs automatically over Bluetooth; prompts for a password only if the server is Private).")
                 }
 
                 if vault.isCarPaired {
@@ -104,7 +98,6 @@ struct PairingSheetView: View {
             }
             .onAppear {
                 remoteUrlDraft = vault.remoteServerUrl
-                remoteTokenDraft = vault.remoteAccountToken
             }
         }
     }

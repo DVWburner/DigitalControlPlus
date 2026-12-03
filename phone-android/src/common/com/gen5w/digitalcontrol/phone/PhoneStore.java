@@ -83,27 +83,32 @@ public final class PhoneStore {
         String priv = readSecret("phone_priv_b64");
         String grant = readSecret("pairing_grant_sig");
         String remTok = readSecret("remote_account_token");
+        String remPwMap = readSecret("server_passwords_by_url_v1");
 
         prefs.edit().putBoolean("cloud_backup_enabled", enabled).commit();
         if (enabled) {
             SharedPreferences.Editor ed = prefs.edit().putString("phone_priv_b64", priv);
             if (!grant.isEmpty()) ed.putString("pairing_grant_sig", grant);
             if (!remTok.isEmpty()) ed.putString("remote_account_token", remTok);
+            if (!remPwMap.isEmpty()) ed.putString("server_passwords_by_url_v1", remPwMap);
             ed.commit();
             localOnlyPrefs.edit()
                     .remove("phone_priv_b64")
                     .remove("pairing_grant_sig")
                     .remove("remote_account_token")
+                    .remove("server_passwords_by_url_v1")
                     .commit();
         } else {
             SharedPreferences.Editor led = localOnlyPrefs.edit().putString("phone_priv_b64", priv);
             if (!grant.isEmpty()) led.putString("pairing_grant_sig", grant);
             if (!remTok.isEmpty()) led.putString("remote_account_token", remTok);
+            if (!remPwMap.isEmpty()) led.putString("server_passwords_by_url_v1", remPwMap);
             led.commit();
             prefs.edit()
                     .remove("phone_priv_b64")
                     .remove("pairing_grant_sig")
                     .remove("remote_account_token")
+                    .remove("server_passwords_by_url_v1")
                     .commit();
         }
         notifyGoogleBackupChanged();
@@ -292,27 +297,133 @@ public final class PhoneStore {
         return prefs.getString("remote_url", PhoneEditionBridge.DEFAULT_REMOTE_URL);
     }
 
-    public void setRemoteServerUrl(String url) {
+    public synchronized void setRemoteServerUrl(String url) {
         if (!PhoneEditionBridge.REMOTE_ENABLED) return;
         String normalized = RemoteEnvelope.normalizeServerUrl(url);
         if (normalized.isEmpty()) {
             prefs.edit().remove("remote_url").apply();
+            writeSecret("remote_account_token", "");
             notifyGoogleBackupChanged();
             return;
         }
         prefs.edit().putString("remote_url", normalized).apply();
+        String savedPw = getServerPasswordForUrl(normalized);
+        writeSecret("remote_account_token", savedPw);
         notifyGoogleBackupChanged();
     }
 
-    public String getRemoteAccountToken() {
+    public synchronized String getRemoteAccountToken() {
+        String curUrl = getRemoteServerUrl();
+        if (curUrl != null && !curUrl.isEmpty()) {
+            String saved = getServerPasswordForUrl(curUrl);
+            if (!saved.isEmpty()) return saved;
+        }
         return readSecret("remote_account_token");
     }
 
-    public void setRemoteAccountToken(String token) {
-        if (PhoneEditionBridge.REMOTE_ENABLED) {
-            writeSecret("remote_account_token", token == null ? "" : token.trim());
-            notifyGoogleBackupChanged();
+    public synchronized String getServerPasswordForUrl(String url) {
+        String normalized = RemoteEnvelope.normalizeServerUrl(url);
+        if (normalized.isEmpty()) return "";
+        JSONObject map = loadServerPasswordsJsonLocked();
+        String v = map.optString(normalized, "").trim();
+        if (!v.isEmpty()) return v;
+        if (normalized.equals(getRemoteServerUrl())) {
+            return readSecret("remote_account_token").trim();
         }
+        return "";
+    }
+
+    public synchronized void setRemoteAccountToken(String token) {
+        if (PhoneEditionBridge.REMOTE_ENABLED) {
+            setServerPasswordForUrl(getRemoteServerUrl(), token);
+        }
+    }
+
+    public synchronized void setServerPasswordForUrl(String url, String password) {
+        if (!PhoneEditionBridge.REMOTE_ENABLED) return;
+        String normalized = RemoteEnvelope.normalizeServerUrl(url);
+        String clean = password == null ? "" : password.trim();
+        if (!normalized.isEmpty()) {
+            JSONObject map = loadServerPasswordsJsonLocked();
+            try {
+                if (clean.isEmpty()) {
+                    map.remove(normalized);
+                } else {
+                    map.put(normalized, clean);
+                }
+                saveServerPasswordsJsonLocked(map);
+            } catch (Throwable ignored) {
+            }
+        }
+        if (normalized.equals(getRemoteServerUrl())) {
+            writeSecret("remote_account_token", clean);
+        }
+        notifyGoogleBackupChanged();
+    }
+
+    private JSONObject loadServerPasswordsJsonLocked() {
+        String raw = readSecret("server_passwords_by_url_v1");
+        if (raw == null || raw.isEmpty()) return new JSONObject();
+        try {
+            String plain = unwrapWithAndroidKeystoreOrPlain(raw);
+            return new JSONObject(plain);
+        } catch (Throwable ignored) {
+            return new JSONObject();
+        }
+    }
+
+    private void saveServerPasswordsJsonLocked(JSONObject map) {
+        String plain = map == null ? "{}" : map.toString();
+        writeSecret("server_passwords_by_url_v1", wrapWithAndroidKeystoreOrPlain(plain));
+    }
+
+    private static String wrapWithAndroidKeystoreOrPlain(String plain) {
+        try {
+            java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            String alias = "gen5w_server_pw_aes_v1";
+            javax.crypto.SecretKey key;
+            if (ks.containsAlias(alias)) {
+                key = ((java.security.KeyStore.SecretKeyEntry) ks.getEntry(alias, null)).getSecretKey();
+            } else {
+                javax.crypto.KeyGenerator kg = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                android.security.keystore.KeyGenParameterSpec spec =
+                        new android.security.keystore.KeyGenParameterSpec.Builder(
+                                alias,
+                                android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                                        | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                                .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                                .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                                .setKeySize(256)
+                                .build();
+                kg.init(spec);
+                key = kg.generateKey();
+            }
+            javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            c.init(javax.crypto.Cipher.ENCRYPT_MODE, key);
+            byte[] iv = c.getIV();
+            byte[] ct = c.doFinal(plain.getBytes(CryptoBox.UTF8));
+            return "AKS1:" + CryptoBox.base64Encode(iv) + ":" + CryptoBox.base64Encode(ct);
+        } catch (Throwable ignored) {
+            return plain;
+        }
+    }
+
+    private static String unwrapWithAndroidKeystoreOrPlain(String stored) throws Exception {
+        if (stored == null) return "{}";
+        if (!stored.startsWith("AKS1:")) return stored;
+        String[] parts = stored.split(":", 3);
+        if (parts.length != 3) return "{}";
+        java.security.KeyStore ks = java.security.KeyStore.getInstance("AndroidKeyStore");
+        ks.load(null);
+        java.security.KeyStore.Entry entry = ks.getEntry("gen5w_server_pw_aes_v1", null);
+        if (!(entry instanceof java.security.KeyStore.SecretKeyEntry)) return "{}";
+        javax.crypto.SecretKey key = ((java.security.KeyStore.SecretKeyEntry) entry).getSecretKey();
+        byte[] iv = CryptoBox.base64Decode(parts[1]);
+        byte[] ct = CryptoBox.base64Decode(parts[2]);
+        javax.crypto.Cipher c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+        c.init(javax.crypto.Cipher.DECRYPT_MODE, key, new javax.crypto.spec.GCMParameterSpec(128, iv));
+        return new String(c.doFinal(ct), CryptoBox.UTF8);
     }
 
     public boolean isUseMiles() {
@@ -446,7 +557,7 @@ public final class PhoneStore {
         writeSecret("phone_priv_b64", privPkcs8B64);
         writeSecret("pairing_grant_sig", b.pairingGrantSigB64);
         if (PhoneEditionBridge.REMOTE_ENABLED && !b.remoteAccountToken.isEmpty()) {
-            writeSecret("remote_account_token", b.remoteAccountToken);
+            setServerPasswordForUrl(b.remoteUrl, b.remoteAccountToken);
         }
         notifyGoogleBackupChanged();
     }

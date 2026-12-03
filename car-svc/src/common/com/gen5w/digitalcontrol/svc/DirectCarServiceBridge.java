@@ -29,6 +29,12 @@ final class DirectCarServiceBridge {
     private static final String SVC_SYSTEM = "com.hkmc.micom.system";
     private static final String IFACE_SYSTEM = "com.hkmc.micom.ISystemService";
 
+    private static final String SVC_POWER = "com.hkmc.micom.power";
+    private static final String IFACE_POWER = "com.hkmc.power.IMicomPowerService";
+    private static final int ACC_STATUS_ACCON = 0;
+    private static final int ACC_STATUS_PRESYSTEMOFF = 7;
+    private static final int ACC_STATUS_OFF = 0xFF;
+
     private static final String SVC_DATC = "com.hkmc.micom.datc";
     private static final String IFACE_DATC = "com.hkmc.datc.IDATCService";
     private static final String IFACE_DATC_LISTENER = "com.hkmc.datc.IDATCListener";
@@ -178,6 +184,7 @@ final class DirectCarServiceBridge {
     private volatile int bcmWdwRr = -1;
     private volatile boolean vrSignalsEnabled = false;
     private volatile boolean datcVrEnabled = false;
+    private volatile long lastCanTxCmdMs = 0L;
 
     // Direct IHEVService Battery Preconditioning state (bypasses HMG-API EV_RDY=1 check in Utility Mode)
     private static final int DIRECT_COND_ROUTE_KM = 9;
@@ -190,18 +197,116 @@ final class DirectCarServiceBridge {
     private volatile long lastDirectCondKeepMs = 0L;
     private volatile String directCondTerminalState = null;
 
-    // OEM Bluelink HSCAN Remote Climate state (used when IGN1 is off / hv.ready != 1)
+    // OEM Bluelink HSCAN Remote Climate & IG3 power-hygiene state (used when IGN1 is off / hv.ready != 1)
+    private static final long IG3_IDLE_RELEASE_MS = 4000L;
+    private static final long POST_IG3_TMU_QUIET_MS = 6500L;
     private volatile boolean remoteClimateActive = false;
+    private volatile boolean ig3RequestedByUs = false;
+    private volatile boolean tmuRdyAsserted = false;
+    private volatile boolean startupTmuHygieneDone = false;
+    private volatile boolean delayModeHygieneDone = false;
+    private volatile long lastRemoteIg3TouchMs = 0L;
+    private volatile long postReleaseHygieneUntilMs = 0L;
+    private volatile long lastPostReleaseTmuSweepMs = 0L;
     private volatile String lastRemoteTargetTemp = null;
     private volatile Boolean lastRemoteTargetCelsius = null;
     private volatile boolean lastRemoteFrontDefrost = false;
 
+    // MICOM / BCM power state tracking for low-power sleep readiness
+    private volatile int lastAccStatus = ACC_STATUS_ACCON;
+    private volatile boolean lastPreparingSystemOff = false;
+    private volatile boolean lastIgnOn = false;
+    private volatile boolean lastRawEvReady = false;
+    private volatile boolean lastEvReady = false;
+    private volatile boolean lastUtilModeOn = false;
+
     private final AtomicInteger activeCommandDepth = new AtomicInteger(0);
 
+    boolean isPreparingOrSystemOff() {
+        return lastPreparingSystemOff
+                || lastAccStatus == ACC_STATUS_PRESYSTEMOFF
+                || lastAccStatus == ACC_STATUS_OFF;
+    }
+
+    boolean isDisplayOrAccOff() {
+        return isPreparingOrSystemOff() || (lastAccStatus != ACC_STATUS_ACCON && !lastIgnOn && !lastEvReady);
+    }
+
+    boolean isLowPowerStandby() {
+        return !lastIgnOn && !lastEvReady && !lastUtilModeOn
+                && lastAccStatus != ACC_STATUS_ACCON
+                && !remoteClimateActive
+                && !directCondActive
+                && activeCommandDepth.get() == 0;
+    }
+
+    String buildInternalDiagSummary() {
+        return "acc=" + lastAccStatus
+                + ",prepOff=" + (lastPreparingSystemOff ? 1 : 0)
+                + ",ign=" + (lastIgnOn ? 1 : 0)
+                + ",rdy=" + (lastEvReady ? 1 : 0)
+                + ",rawRdy=" + (lastRawEvReady ? 1 : 0)
+                + ",util=" + (lastUtilModeOn ? 1 : 0)
+                + ",remClim=" + (remoteClimateActive ? 1 : 0)
+                + ",ig3Ours=" + (ig3RequestedByUs ? 1 : 0)
+                + ",tmuRdy=" + (tmuRdyAsserted ? 1 : 0)
+                + ",datcVr=" + (datcVrEnabled ? 1 : 0)
+                + ",vrSig=" + (vrSignalsEnabled ? 1 : 0)
+                + ",cond=" + (directCondActive ? 1 : 0)
+                + ",lowPwr=" + (isLowPowerStandby() ? 1 : 0);
+    }
+
+    ClassLoader getHscanLoaderForDiag() {
+        return getInterfaceLoader(true);
+    }
+
     void pollAll(Map<String, String> out) {
-        ensureBcmListenerRegistered();
+        Boolean prepOff = callBoolNoArg(SVC_POWER, IFACE_POWER, "isPreparingSystemOff", false);
+        Integer pwrSt = callIntNoArg(SVC_POWER, IFACE_POWER, "getPowerStatus", false);
+        lastPreparingSystemOff = Boolean.TRUE.equals(prepOff);
+        if (pwrSt != null && pwrSt.intValue() >= 0) {
+            lastAccStatus = pwrSt.intValue();
+            out.put("power.acc_status", String.valueOf(lastAccStatus));
+        }
+        if (isPreparingOrSystemOff()) {
+            releaseIdleCanTxSignals();
+            return;
+        }
+
+        Boolean ignObj = callBoolNoArg(SVC_BCM, IFACE_BCM, "getIGNStatus", false);
+        boolean ignOn = Boolean.TRUE.equals(ignObj);
+        lastIgnOn = ignOn;
+        if (ignObj != null) {
+            out.put("power.ign", ignOn ? "1" : "0");
+        }
+
+        Integer utilMode = pollHevUtilityMode();
+        if (utilMode != null && utilMode >= 0 && utilMode != 0xFFFF) {
+            out.put("hv.utility_mode", String.valueOf(utilMode));
+        }
+        boolean isUtilOn = utilMode != null && utilMode.intValue() == 2;
+        lastUtilModeOn = isUtilOn;
+
+        Integer evReady = pollHevEvReady();
+        boolean rawReady = evReady != null && evReady.intValue() == 1;
+        lastRawEvReady = rawReady;
+        // CRITICAL: On Gen5W, IHEVService.getHEVStatus(VCU_RDY) retains the stale 1 in mHEVStatusCache RAM
+        // after the car turns OFF (ignOn == false and AccStatus leaves ACCON(0), e.g., ADM(2) -> DELAYMODE(6)).
+        // Only treat EV Ready as active when IGN1 is ON, Utility Mode is ON, or MICOM is in ACCON(0)!
+        boolean isReady = rawReady && (ignOn || isUtilOn || lastAccStatus == ACC_STATUS_ACCON);
+        lastEvReady = isReady;
+        if (isReady) {
+            out.put("hv.ready", "1");
+        } else if (!ignOn && !isUtilOn && lastAccStatus != ACC_STATUS_ACCON) {
+            out.put("hv.ready", "0");
+        } else if (evReady != null && evReady >= 0 && evReady != 0xFFFF) {
+            out.put("hv.ready", String.valueOf(evReady));
+        }
+
+        boolean canTxAllowed = ignOn || isReady || isUtilOn || (lastAccStatus == ACC_STATUS_ACCON);
+        ensureBcmListenerRegistered(canTxAllowed);
         ensureDatcListenerRegistered();
-        ensureClusterListenerAndRequestBattInfo();
+        ensureClusterListenerAndRequestBattInfo(canTxAllowed);
 
         // Fast vehicle state
         Float spd = callFloatArgByte(SVC_HSCAN, IFACE_HSCAN, "getCarSpeed", (byte) 0, true);
@@ -212,14 +317,6 @@ final class DirectCarServiceBridge {
         Integer gearP = callIntNoArg(SVC_SYSTEM, IFACE_SYSTEM, "getGearPStatus", false);
         if (gearP != null && (gearP == 0 || gearP == 1)) {
             out.put("gear.park", gearP == 1 ? "1" : "0");
-        }
-        Integer evReady = pollHevEvReady();
-        if (evReady != null && evReady >= 0 && evReady != 0xFFFF) {
-            out.put("hv.ready", String.valueOf(evReady));
-        }
-        Integer utilMode = pollHevUtilityMode();
-        if (utilMode != null && utilMode >= 0 && utilMode != 0xFFFF) {
-            out.put("hv.utility_mode", String.valueOf(utilMode));
         }
         Integer utilWarn = pollHevUtilityWarn();
         if (utilWarn != null && utilWarn >= 0 && utilWarn != 0xFFFF) {
@@ -316,6 +413,7 @@ final class DirectCarServiceBridge {
         pollDatcClimate(out);
         pollBodyAndSeats(out);
         maintainDirectBatteryConditioning(out);
+        maintainIdlePowerHygiene(out, canTxAllowed);
     }
 
     private void pollDatcClimate(Map<String, String> out) {
@@ -452,9 +550,14 @@ final class DirectCarServiceBridge {
             out.put("hv.ig3", String.valueOf(ig3Rly));
         }
         Integer hscanAc = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getAirConOnOffStatus", true);
+        if (hscanAc != null) {
+            out.put("hscan.ac_raw", String.valueOf(hscanAc));
+        }
         boolean hscanOn = hscanAc != null && hscanAc > 0 && hscanAc <= 10;
+        boolean wasRemoteClimateActive = remoteClimateActive;
         if (hscanOn) {
             remoteClimateActive = true;
+            lastRemoteIg3TouchMs = System.currentTimeMillis();
             if (!isOn) {
                 isOn = true;
                 out.put("climate.on", "1");
@@ -468,6 +571,14 @@ final class DirectCarServiceBridge {
             }
         } else if (hscanAc != null && hscanAc == 0 && !"1".equals(out.get("hv.ready"))) {
             remoteClimateActive = false;
+            if (wasRemoteClimateActive && activeCommandDepth.get() == 0) {
+                // Car's built-in 10-minute remote climate timer ended naturally; release IG3 & TMU_RDY so AVN can sleep
+                DiagLogger.logEvent("IG3-AUTO-RELEASE", "Remote climate ended naturally; releasing IG3/TMU");
+                PowerDiagRecorder.record("IG3-AUTO-RELEASE", "hscanAc dropped 1->0 naturally while hv.ready!=1; tearing down IG3/TMU");
+                releaseRemoteIg3AndTmuSession(out);
+                PowerDiagRecorder.armSleepWatchWindow("natural_climate_timeout");
+                PowerDiagRecorder.captureMilestoneSnapshotAsync("post_natural_climate_timeout", buildInternalDiagSummary());
+            }
         }
         if (driverStr == null) {
             Integer hscanTempCode = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getSettingAirConTemperature", true);
@@ -606,14 +717,20 @@ final class DirectCarServiceBridge {
         Map<String, String> snap = latest != null ? latest : new HashMap<String, String>();
         long t0 = System.currentTimeMillis();
         DiagLogger.logCarAction("EXEC-START", "cmd=" + cmd + " argLen=" + arg.length());
+        PowerDiagRecorder.record("CMD-START", "cmd=" + cmd + " arg=" + (arg.length() > 80 ? (arg.substring(0, 80) + "...") : arg)
+                + " | " + buildInternalDiagSummary());
         activeCommandDepth.incrementAndGet();
         try {
             CommandReply rep = executeCommandInternal(cmd, arg, snap);
+            long dur = System.currentTimeMillis() - t0;
             DiagLogger.logCarAction("EXEC-DONE", "cmd=" + cmd + " ok=" + rep.ok
-                    + " ms=" + (System.currentTimeMillis() - t0) + " msg=\"" + rep.message + "\"");
+                    + " ms=" + dur + " msg=\"" + rep.message + "\"");
+            PowerDiagRecorder.record("CMD-DONE", "cmd=" + cmd + " ok=" + rep.ok + " ms=" + dur
+                    + " msg=\"" + rep.message + "\" | " + buildInternalDiagSummary());
             return rep;
         } catch (Throwable t) {
             DiagLogger.logCarAction("EXEC-ERR", "cmd=" + cmd + " err=" + t);
+            PowerDiagRecorder.record("CMD-ERR", "cmd=" + cmd + " err=" + t);
             return new CommandReply(false, "Error: " + t.getMessage());
         } finally {
             activeCommandDepth.decrementAndGet();
@@ -723,24 +840,27 @@ final class DirectCarServiceBridge {
                     || ("climate_toggle".equals(cmd) && currentlyOn);
             int fanRaw = wantOff ? 0 : (Math.max(1, Math.min(8, lastKnownFanStep)) + 1);
             if (wantOff) {
-                boolean fOk = callDatcSetFront(51, 0) || callDatcSetFront(5, 0);
-                boolean vOk = callDatcSetVr(5, 0, 0);
                 if (shouldUseRemoteClimate(snap) || remoteClimateActive || isIg3Active(snap)) {
+                    boolean fOk = shouldUseRemoteClimate(snap)
+                            ? false
+                            : (callDatcSetFront(51, 0) || callDatcSetFront(5, 0));
                     CommandReply remOff = stopBluelinkRemoteClimate(snap);
-                    return new CommandReply(remOff.ok || fOk || vOk,
+                    return new CommandReply(remOff.ok || fOk,
                             remOff.ok ? remOff.message : "Climate OFF");
                 }
+                boolean fOk = callDatcSetFront(51, 0) || callDatcSetFront(5, 0);
+                boolean vOk = callDatcSetVr(5, 0, 0);
                 boolean ok = fOk || vOk;
                 return new CommandReply(ok, ok ? "Climate OFF" : "DATC unavailable");
             } else {
+                if (shouldUseRemoteClimate(snap)) {
+                    CommandReply remOn = startBluelinkRemoteClimateFromSnapshot(snap, null, null, null, null);
+                    if (remOn.ok) return remOn;
+                }
                 boolean fOk = callDatcSetFront(5, fanRaw);
                 boolean vOk = callDatcSetVr(5, fanRaw, 0);
                 boolean ok = fOk || vOk;
                 if (ok) syncDualZoneTemps(snap, null);
-                if (shouldUseRemoteClimate(snap)) {
-                    CommandReply remOn = startBluelinkRemoteClimateFromSnapshot(snap, null, null, null, null);
-                    return new CommandReply(remOn.ok || ok, remOn.ok ? remOn.message : "Climate ON (Synced)");
-                }
                 return new CommandReply(ok, ok ? "Climate ON (Synced)" : "DATC unavailable");
             }
         }
@@ -859,13 +979,14 @@ final class DirectCarServiceBridge {
                     ? Math.max(0, Math.min(8, parseIntSafe(arg, cur)))
                     : ("climate_fan_up".equals(cmd) ? Math.min(8, Math.max(1, cur + 1)) : Math.max(0, cur - 1));
             if (target > 0) lastKnownFanStep = target;
+            if (target == 0 && (shouldUseRemoteClimate(snap) || remoteClimateActive || isIg3Active(snap))) {
+                boolean fOk = shouldUseRemoteClimate(snap) ? false : callDatcSetFront(51, 0);
+                CommandReply remOff = stopBluelinkRemoteClimate(snap);
+                return new CommandReply(remOff.ok || fOk, remOff.ok ? remOff.message : "Climate Fan OFF");
+            }
             boolean ok = target == 0
                     ? (callDatcSetVr(5, 0, 0) || callDatcSetFront(51, 0))
                     : callDatcSetVr(5, target + 1, 0);
-            if (target == 0 && (shouldUseRemoteClimate(snap) || remoteClimateActive || isIg3Active(snap))) {
-                CommandReply remOff = stopBluelinkRemoteClimate(snap);
-                return new CommandReply(remOff.ok || ok, remOff.ok ? remOff.message : "Climate Fan OFF");
-            }
             if (ok && target > 0) syncDualZoneTemps(snap, null);
             if (target > 0 && shouldUseRemoteClimate(snap)) {
                 return new CommandReply(ok, "Fan " + target + " Sent (Ign-Off Remote locks Auto 1)");
@@ -1041,7 +1162,8 @@ final class DirectCarServiceBridge {
         if ("tmu_fatc_on".equals(cmd)) {
             CommandReply rem = startBluelinkRemoteClimateFromSnapshot(snap, null, null, null, null);
             if (rem.ok) return rem;
-            callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 1);
+            ig3RequestedByUs = true;
+            lastRemoteIg3TouchMs = System.currentTimeMillis();
             boolean ig3Ok = callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
             sleepMs(80L);
             int tmuTemp = computeBluelinkTempCode(null, isCelsius(snap), snap);
@@ -1049,36 +1171,43 @@ final class DirectCarServiceBridge {
             boolean fatcOk = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestFATCOnOff", true);
             boolean acOk = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestAirConOnOff", true);
             boolean ok = fatcOk || acOk;
+            if (ok) remoteClimateActive = true;
             return new CommandReply(ok, ok
                     ? ("TMU FATC + IG3 Sent (tempCode=" + tmuTemp + ", IG3=" + ig3Ok + ")")
                     : "HSCAN/ITMUService unavailable");
         }
         if ("tmu_nostart_ac".equals(cmd)) {
-            callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 1);
+            ig3RequestedByUs = true;
+            lastRemoteIg3TouchMs = System.currentTimeMillis();
             callHscanSendIg3RlyMode((byte) 3);
             callHscanTmuIg3DrvState(1);
             boolean ig3Ok = callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
             sleepMs(80L);
             boolean ok = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestNoStartAC", true);
+            if (ok) remoteClimateActive = true;
             return new CommandReply(ok, ok
                     ? ("TMU No-Start Park A/C Sent (IG3=" + ig3Ok + ")")
                     : "ITMUService.requestNoStartAC unavailable");
         }
         if ("tmu_remote_start".equals(cmd)) {
-            callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 1);
+            ig3RequestedByUs = true;
+            lastRemoteIg3TouchMs = System.currentTimeMillis();
             callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
             boolean engOk = callVoidNoArg(SVC_TMU, IFACE_TMU, "requestStartEngine");
             sleepMs(120L);
             int tmuTemp = computeBluelinkTempCode(null, isCelsius(snap), snap);
             callIntWrite1(SVC_TMU, IFACE_TMU, "requestFATCTempSet", tmuTemp);
             boolean fatcOk = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestFATCOnOff", true);
+            if (engOk || fatcOk) remoteClimateActive = true;
             return new CommandReply(engOk || fatcOk, (engOk || fatcOk)
                     ? ("TMU StartEngine + FATC Sent (tempCode=" + tmuTemp + ")")
                     : "ITMUService.requestStartEngine unavailable");
         }
         if ("tmu_fatc_off".equals(cmd)) {
-            callDatcSetFront(51, 0);
-            callDatcSetVr(5, 0, 0);
+            if (!shouldUseRemoteClimate(snap) && (lastIgnOn || lastUtilModeOn || lastAccStatus == ACC_STATUS_ACCON)) {
+                callDatcSetFront(51, 0);
+                callDatcSetVr(5, 0, 0);
+            }
             return stopBluelinkRemoteClimate(snap);
         }
 
@@ -1137,6 +1266,13 @@ final class DirectCarServiceBridge {
                     rlSeatOp,
                     rrSeatOp
             );
+            if (remReply != null && remReply.ok) {
+                String dispTemp = convertTempLabelForDisplay(theme.driverTemp, theme.celsius, isCelsius(snap));
+                String unit = isCelsius(snap) ? "\u00B0C" : "\u00B0F";
+                String tempBadge = dispTemp != null ? (dispTemp + unit) : "";
+                return new CommandReply(true, "Remote Profile Applied: " + theme.name
+                        + (tempBadge.isEmpty() ? " (Auto 1)" : (" (" + tempBadge + " \u00B7 Auto 1)")));
+            }
         }
 
         boolean hvacOk;
@@ -1264,6 +1400,7 @@ final class DirectCarServiceBridge {
     }
 
     private void ensureVrSignalsEnabled() {
+        lastCanTxCmdMs = System.currentTimeMillis();
         if (vrSignalsEnabled) return;
         // Mirrors OEM HKMC_VoiceHandler FeatureVehicle.AW() CAN TX enable flags
         boolean any = callIntWrite1(SVC_VR, IFACE_VR, "All_Window_Req", 1);
@@ -1278,6 +1415,7 @@ final class DirectCarServiceBridge {
     }
 
     private void refreshTrunkVrSignals() {
+        lastCanTxCmdMs = System.currentTimeMillis();
         callIntWrite1(SVC_VR, IFACE_VR, "All_TrunkTl_Req", 1);
         callIntWrite1(SVC_VR, IFACE_VR, "All_PTGCNTL_Req", 1);
         boolean any = callIntWrite1(SVC_VR, IFACE_VR, "set_TxSignal_Exist_Req", 1);
@@ -1461,7 +1599,7 @@ final class DirectCarServiceBridge {
                 : "Seat command unavailable");
     }
 
-    private synchronized void ensureBcmListenerRegistered() {
+    private synchronized void ensureBcmListenerRegistered(boolean canTxAllowed) {
         IBinder b = getBinder(SVC_BCM);
         if (b == null || !b.isBinderAlive()) {
             registeredBcmService = null;
@@ -1534,8 +1672,10 @@ final class DirectCarServiceBridge {
                 data.recycle();
                 reply.recycle();
             }
-            callVoidNoArg(SVC_BCM, IFACE_BCM, "getDoorLockStatus");
-            callVoidNoArg(SVC_BCM, IFACE_BCM, "getHoodStatusInfo");
+            if (canTxAllowed) {
+                callVoidNoArg(SVC_BCM, IFACE_BCM, "getDoorLockStatus");
+                callVoidNoArg(SVC_BCM, IFACE_BCM, "getHoodStatusInfo");
+            }
         } catch (Throwable ignored) {
         }
     }
@@ -1757,7 +1897,7 @@ final class DirectCarServiceBridge {
         }
     }
 
-    private synchronized void ensureClusterListenerAndRequestBattInfo() {
+    private synchronized void ensureClusterListenerAndRequestBattInfo(boolean canTxAllowed) {
         IBinder b = getBinder(SVC_CLUSTER);
         if (b == null || !b.isBinderAlive()) {
             registeredClusterService = null;
@@ -1817,6 +1957,11 @@ final class DirectCarServiceBridge {
                 }
             } catch (Throwable ignored) {
             }
+        }
+        // CRITICAL: Only send requestBatteryInfoReq (ClusterService CAN TX 0x61) when IGN / EV Ready / Utility Mode is ON.
+        // Periodic CAN TX while IGN is OFF prevents C-CAN sleep and blocks MICOM from powering down the AVN!
+        if (!canTxAllowed) {
+            return;
         }
         long now = System.currentTimeMillis();
         if (now - lastClusterBattReqMs >= 5000L) {
@@ -2130,25 +2275,60 @@ final class DirectCarServiceBridge {
     }
 
     private boolean shouldUseRemoteClimate(Map<String, String> snap) {
-        String rdy = snap == null ? null : snap.get("hv.ready");
-        if (rdy != null) return !"1".equals(rdy);
+        if (snap != null) {
+            String ign = snap.get("power.ign");
+            String util = snap.get("hv.utility_mode");
+            String acc = snap.get("power.acc_status");
+            if ("1".equals(ign) || "2".equals(util)) {
+                return false;
+            }
+            if ("0".equals(ign) && acc != null && !"0".equals(acc)) {
+                return true;
+            }
+            String rdy = snap.get("hv.ready");
+            if (rdy != null) {
+                return !"1".equals(rdy);
+            }
+        }
+        if (lastIgnOn || lastUtilModeOn) {
+            return false;
+        }
+        if (lastAccStatus != ACC_STATUS_ACCON) {
+            return true;
+        }
         Integer liveRdy = pollHevEvReady();
         return liveRdy == null || liveRdy.intValue() != 1;
     }
 
     private boolean isIg3Active(Map<String, String> snap) {
-        if (snap != null && "1".equals(snap.get("hv.ig3"))) return true;
+        if (snap != null) {
+            String ig3Val = snap.get("hv.ig3");
+            if (ig3Val != null && !"0".equals(ig3Val) && !"-1".equals(ig3Val)) {
+                return true;
+            }
+        }
         Integer rly = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
-        return rly != null && rly.intValue() != 0;
+        return rly != null && rly.intValue() > 0;
     }
 
     private void ensureIg3AwakeForRemoteClimate(Map<String, String> snap) {
-        callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 1);
-        callHscanSendIg3RlyMode((byte) 3); // MONITORING_MODE = 3 on EV
-        callHscanTmuIg3DrvState(1);
-        callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
+        // Mirror OEM TAppService IG3Checker.az: sendIG3RlyMode(3) + requestTMUIG3DrvState(1) + reqEVIG3Change(true).
+        // Note: on E-GMP (Ioniq 5), getIG3RlyMode() returns 8 (or 1) when IG3 is active, and stock com.hkmc.daudio.app.ev3
+        // automatically asserts setTmuRdy(1) ~2s after onEVIG3Changed(true), which MUST be cleared on teardown!
+        Integer preRly = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
+        Boolean preEng = callBoolNoArg(SVC_BCM, IFACE_BCM, "getEngineStatus", false);
+        ig3RequestedByUs = true;
+        postReleaseHygieneUntilMs = 0L;
+        lastRemoteIg3TouchMs = System.currentTimeMillis();
+        boolean okRly = callHscanSendIg3RlyMode((byte) 3); // MONITORING_MODE = 3 on EV
+        boolean okDrv = callHscanTmuIg3DrvState(1);
+        boolean okHev = callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
         Integer rly = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
-        if (rly != null && rly.intValue() == 1) {
+        PowerDiagRecorder.record("IG3-WAKE", "preRly=" + preRly + " preEng=" + preEng
+                + " -> sendIG3RlyMode(3)=" + okRly + " tmuIg3Drv(1)=" + okDrv
+                + " reqEVIG3Change(true)=" + okHev + " immRly=" + rly);
+        if (rly != null && rly.intValue() > 0) {
+            if (snap != null) snap.put("hv.ig3", String.valueOf(rly));
             sleepMs(120L);
             return;
         }
@@ -2157,8 +2337,9 @@ final class DirectCarServiceBridge {
         for (int i = 0; i < 5; i++) {
             rly = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
             Boolean eng = callBoolNoArg(SVC_BCM, IFACE_BCM, "getEngineStatus", false);
-            if ((rly != null && rly.intValue() == 1) || Boolean.TRUE.equals(eng)) {
-                if (snap != null) snap.put("hv.ig3", "1");
+            PowerDiagRecorder.record("IG3-WAKE-POLL", "iter=" + i + " rly=" + rly + " bcmEng=" + eng);
+            if ((rly != null && rly.intValue() > 0) || Boolean.TRUE.equals(eng)) {
+                if (snap != null) snap.put("hv.ig3", String.valueOf(rly != null && rly.intValue() > 0 ? rly : 1));
                 sleepMs(80L);
                 return;
             }
@@ -2224,6 +2405,7 @@ final class DirectCarServiceBridge {
             int astSeatOp,
             int rlSeatOp,
             int rrSeatOp) {
+        PowerDiagRecorder.captureMilestoneSnapshotAsync("pre_climate_on", buildInternalDiagSummary());
         ensureIg3AwakeForRemoteClimate(snap);
 
         int tempCode = computeBluelinkTempCode(rawTemp, inputCelsius, snap);
@@ -2231,12 +2413,15 @@ final class DirectCarServiceBridge {
         lastRemoteFrontDefrost = frontDefrost;
 
         boolean hscanOk = callHscanImmediatelyAirCon(1, 0, tempCode, frontDefrost);
-        callHscanBool1("requestFrontDefrosterOnOff", frontDefrost);
+        boolean defOk = callHscanBool1("requestFrontDefrosterOnOff", frontDefrost);
 
         // Supplementary ITMUService signals
-        callIntWrite1(SVC_TMU, IFACE_TMU, "requestFATCTempSet", tempCode);
+        boolean tmuTmp = callIntWrite1(SVC_TMU, IFACE_TMU, "requestFATCTempSet", tempCode);
         boolean tmuFatc = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestFATCOnOff", true);
         boolean tmuAc = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestAirConOnOff", true);
+        PowerDiagRecorder.record("BL-CLIM-ON-TX", "rawTemp=" + rawTemp + " tempCode=" + tempCode
+                + " frontDef=" + frontDefrost + " hscanOk=" + hscanOk + " defOk=" + defOk
+                + " tmuTmp=" + tmuTmp + " tmuFatc=" + tmuFatc + " tmuAc=" + tmuAc);
 
         // Apply BCM Telematics Heating & Seat Profile (ALL_HU_GW_E_02) if any body heat/seat option requested
         boolean anyBody = rearDefrost != null || wheelHeat != null
@@ -2260,6 +2445,7 @@ final class DirectCarServiceBridge {
         boolean ok = hscanOk || tmuFatc || tmuAc;
         if (ok) {
             remoteClimateActive = true;
+            PowerDiagRecorder.captureMilestoneSnapshotAsync("post_climate_on", buildInternalDiagSummary());
             boolean dispC = isCelsius(snap);
             String dispTemp = convertTempLabelForDisplay(rawTemp, inputCelsius, dispC);
             if (snap != null) {
@@ -2281,10 +2467,19 @@ final class DirectCarServiceBridge {
     }
 
     private CommandReply stopBluelinkRemoteClimate(Map<String, String> snap) {
-        // 1. Ensure IG3 is awake if needed so DATC/VCU receives the cancel pulse
+        PowerDiagRecorder.captureMilestoneSnapshotAsync("pre_climate_off", buildInternalDiagSummary());
+        // 1. Ensure IG3 is awake ONLY if climate/IG3 was actually active or needed so DATC/VCU receives the cancel pulse
         Integer ig3 = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
-        if (ig3 == null || ig3.intValue() == 0) {
-            callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 1);
+        Integer acBefore = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getAirConOnOffStatus", true);
+        boolean acRunningNow = (acBefore != null && acBefore.intValue() > 0 && acBefore.intValue() <= 10)
+                || remoteClimateActive
+                || (snap != null && "1".equals(snap.get("climate.on")));
+        PowerDiagRecorder.record("BL-CLIM-OFF-BEGIN", "ig3Before=" + ig3 + " acBefore=" + acBefore
+                + " remoteClimateActive=" + remoteClimateActive + " acRunningNow=" + acRunningNow
+                + " | " + buildInternalDiagSummary());
+        if ((ig3 == null || ig3.intValue() == 0) && acRunningNow) {
+            ig3RequestedByUs = true;
+            lastRemoteIg3TouchMs = System.currentTimeMillis();
             callHscanSendIg3RlyMode((byte) 3);
             callHscanTmuIg3DrvState(1);
             callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", true);
@@ -2299,7 +2494,8 @@ final class DirectCarServiceBridge {
         int astOff = isSeatEquipped("passenger") ? 2 : 15;
         int rlOff = isSeatEquipped("rear_left") ? 2 : 15;
         int rrOff = isSeatEquipped("rear_right") ? 2 : 15;
-        if (callBcmHeatingSeatProfileCmd(0, 0, 3, drvOff, astOff, rlOff, rrOff, 0)) {
+        boolean bcmOffOk = callBcmHeatingSeatProfileCmd(0, 0, 3, drvOff, astOff, rlOff, rrOff, 0);
+        if (bcmOffOk) {
             bcmDefogger = 0;
             bcmWheelHeat = 0;
         }
@@ -2307,15 +2503,17 @@ final class DirectCarServiceBridge {
 
         // 4. Wait ~250ms and poll up to ~900ms for getAirConOnOffStatus() == 0
         sleepMs(250L);
+        Integer acAfterPoll = null;
         for (int i = 0; i < 4; i++) {
-            Integer acSt = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getAirConOnOffStatus", true);
-            if (acSt != null && acSt.intValue() == 0) break;
+            acAfterPoll = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getAirConOnOffStatus", true);
+            PowerDiagRecorder.record("BL-CLIM-OFF-POLL", "iter=" + i + " getAirConOnOffStatus=" + acAfterPoll);
+            if (acAfterPoll != null && acAfterPoll.intValue() == 0) break;
             sleepMs(160L);
         }
 
         // 5. OEM RemoteControlCancelClimateMgr falling edge: whereFrom=0, reqType=1, tempSet=0, defrost=false
         boolean fallOk = callHscanImmediatelyAirCon(0, 1, 0, false);
-        callHscanBool1("requestAirConUnitControl", false);
+        boolean unitCtrlOk = callHscanBool1("requestAirConUnitControl", false);
 
         // 6. Legacy ITMUService off signals
         boolean tmuOff = callBoolWrite1(SVC_TMU, IFACE_TMU, "requestFATCOnOff", false)
@@ -2324,17 +2522,23 @@ final class DirectCarServiceBridge {
         callBoolWrite1(SVC_TMU, IFACE_TMU, "requestNoStartHeater", false);
         callVoidNoArg(SVC_TMU, IFACE_TMU, "requestStopEngine");
 
-        // 7. Tear down IG3 relay (OEM IG3Checker.vW) if ignition is not READY
-        if (shouldUseRemoteClimate(snap)) {
-            callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", false);
-            sleepMs(150L);
-            callHscanSendIg3RlyMode((byte) 0);
-            callHscanTmuIg3DrvState(0);
-            if (snap != null) snap.put("hv.ig3", "0");
-        }
+        PowerDiagRecorder.record("BL-CLIM-OFF-TX", "riseOk=" + riseOk + " bcmOffOk=" + bcmOffOk
+                + " acAfterPoll=" + acAfterPoll + " fallOk=" + fallOk
+                + " unitCtrlOk=" + unitCtrlOk + " tmuOff=" + tmuOff);
 
         remoteClimateActive = false;
         lastRemoteFrontDefrost = false;
+
+        // 7. Tear down IG3 relay + clear TMU_RDY + release VR/DATC TX flags (exact OEM IG3Checker.vW sequence).
+        // Unconditionally run whenever IGN1 & Utility Mode are OFF — never skip due to cached VCU_RDY!
+        if (!lastIgnOn && !lastUtilModeOn) {
+            releaseRemoteIg3AndTmuSession(snap);
+            PowerDiagRecorder.armSleepWatchWindow("post_climate_off");
+        } else {
+            releaseIdleCanTxSignals();
+        }
+        PowerDiagRecorder.captureMilestoneSnapshotAsync("post_climate_off", buildInternalDiagSummary());
+
         if (snap != null) {
             snap.put("climate.on", "0");
             snap.put("climate.fan_speed", "0");
@@ -2344,6 +2548,131 @@ final class DirectCarServiceBridge {
         }
         boolean ok = riseOk || fallOk || tmuOff;
         return new CommandReply(ok, ok ? "Remote Climate OFF" : "HSCAN climate cancel unavailable");
+    }
+
+    /**
+     * Exact OEM TAppService IG3Checker.vW() + MICOM low-power sleep release sequence:
+     *  1. Clear IHEVService.setTmuRdy(0) (0x0c14 = 0: OFF) — note that stock com.hkmc.daudio.app.ev3 (TAppEV3)
+     *     automatically asserts setTmuRdy(1) ~2.1s after onEVIG3Changed(true), which blocks MICOM sleep if left at 1!
+     *  2. Send IHEVService.reqEVIG3Change(false) (0x0c12 = 1: OFF) to open EV IG3 relay.
+     *  3. Sleep 1000ms (OEM IG3Checker.Ro = 0x3e8) so MICOM/VCU/ICU processes IG3 OFF before HSCAN clears mode.
+     *  4. Send ITM_HSCANService.sendIG3RlyMode(0), requestTMUIG3DrvState(0), and setTmuRdy(0) again after IG3 drops.
+     *  5. Release any AVN VR / DATC periodic CAN TX enable flags so vehicle CAN buses can enter CAN Sleep.
+     */
+    private void releaseRemoteIg3AndTmuSession(Map<String, String> snap) {
+        boolean okTmuPre = callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 0);
+        tmuRdyAsserted = false;
+        boolean okHevOff = callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", false);
+        sleepMs(1000L);
+        boolean okRly0 = callHscanSendIg3RlyMode((byte) 0);
+        boolean okDrv0 = callHscanTmuIg3DrvState(0);
+        Integer finalRly = null;
+        for (int i = 0; i < 4; i++) {
+            finalRly = callIntNoArg(SVC_HSCAN, IFACE_HSCAN, "getIG3RlyMode", true);
+            PowerDiagRecorder.record("IG3-RELEASE-CHECK", "iter=" + i + " getIG3RlyMode=" + finalRly);
+            if (finalRly == null || finalRly.intValue() <= 0) {
+                break;
+            }
+            sleepMs(220L);
+            if (i == 1 || i == 2) {
+                callBoolWrite1(SVC_HEV, IFACE_HEV, "reqEVIG3Change", false);
+                callHscanSendIg3RlyMode((byte) 0);
+                callHscanTmuIg3DrvState(0);
+            }
+        }
+        // Re-assert setTmuRdy(0) AFTER reqEVIG3Change(false) + 1s settle so TAppEV3 cannot leave 0x0c14=1 latched!
+        boolean okTmuPost = callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 0);
+        Boolean bcmEngAfter = callBoolNoArg(SVC_BCM, IFACE_BCM, "getEngineStatus", false);
+        Integer pwrAfter = callIntNoArg(SVC_POWER, IFACE_POWER, "getPowerStatus", false);
+        Boolean prepAfter = callBoolNoArg(SVC_POWER, IFACE_POWER, "isPreparingSystemOff", false);
+        PowerDiagRecorder.recordSyncFlush("IG3-RELEASE-DONE", "setTmuRdyPre(0)=" + okTmuPre
+                + " reqEVIG3Change(false)=" + okHevOff + " sendIG3RlyMode(0)=" + okRly0
+                + " tmuIg3Drv(0)=" + okDrv0 + " setTmuRdyPost(0)=" + okTmuPost
+                + " finalRly=" + finalRly
+                + " bcmEng=" + bcmEngAfter + " pwrAcc=" + pwrAfter + " prepOff=" + prepAfter);
+        ig3RequestedByUs = false;
+        lastRemoteIg3TouchMs = 0L;
+        long now = System.currentTimeMillis();
+        postReleaseHygieneUntilMs = now + POST_IG3_TMU_QUIET_MS;
+        lastPostReleaseTmuSweepMs = now;
+        startupTmuHygieneDone = true;
+        delayModeHygieneDone = true;
+        releaseIdleCanTxSignals();
+        if (snap != null) {
+            snap.put("hv.ig3", "0");
+        }
+    }
+
+    private void releaseIdleCanTxSignals() {
+        if (datcVrEnabled) {
+            callBoolWrite1(SVC_DATC, IFACE_DATC, "setVRActivity", false);
+            datcVrEnabled = false;
+            PowerDiagRecorder.record("DATC-VR-RELEASE", "setVRActivity(false)");
+        }
+        if (vrSignalsEnabled) {
+            callIntWrite1(SVC_VR, IFACE_VR, "All_Window_Req", 0);
+            callIntWrite1(SVC_VR, IFACE_VR, "All_Sunroof_Req", 0);
+            callIntWrite1(SVC_VR, IFACE_VR, "All_TrunkTl_Req", 0);
+            callIntWrite1(SVC_VR, IFACE_VR, "All_PTGCNTL_Req", 0);
+            callIntWrite1(SVC_VR, IFACE_VR, "set_TxSignal_Exist_Req", 0);
+            vrSignalsEnabled = false;
+            PowerDiagRecorder.record("VR-TX-RELEASE", "All_*_Req(0) + set_TxSignal_Exist_Req(0)");
+        }
+    }
+
+    private void maintainIdlePowerHygiene(Map<String, String> out, boolean canTxAllowed) {
+        if (activeCommandDepth.get() > 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!canTxAllowed) {
+            // Release any lingering VR / DATC periodic CAN TX flags once command activity settles
+            if ((datcVrEnabled || vrSignalsEnabled) && (now - lastCanTxCmdMs) >= 2500L) {
+                releaseIdleCanTxSignals();
+            }
+            boolean ig3Off = isZeroOrEmptyIg3(out.get("hv.ig3"));
+            // One-time startup / post-key-off hygiene: clear any stale setTmuRdy(1) left in MICOM RAM when IGN & climate are OFF
+            if ((!startupTmuHygieneDone || !delayModeHygieneDone) && !remoteClimateActive && ig3Off) {
+                boolean okStartup = callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 0);
+                PowerDiagRecorder.record("IDLE-TMU-HYGIENE", "setTmuRdy(0)=" + okStartup + " acc=" + lastAccStatus);
+                startupTmuHygieneDone = true;
+                delayModeHygieneDone = true;
+            }
+            // Follow-up quiet sweep (~3s after IG3 release) in case TAppEV3 had an async handler message in flight
+            // when IG3 dropped, ensuring setTmuRdy(0) is the final state seen by MICOM before sleep!
+            if (postReleaseHygieneUntilMs > 0L && !remoteClimateActive && ig3Off) {
+                if (now >= postReleaseHygieneUntilMs) {
+                    boolean okFinal = callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 0);
+                    PowerDiagRecorder.record("POST-IG3-TMU-FINAL", "setTmuRdy(0)=" + okFinal);
+                    postReleaseHygieneUntilMs = 0L;
+                } else if ((now - lastPostReleaseTmuSweepMs) >= 2800L) {
+                    lastPostReleaseTmuSweepMs = now;
+                    callIntWrite1(SVC_HEV, IFACE_HEV, "setTmuRdy", 0);
+                }
+            }
+            // Mirror OEM TAppService.bQ(2000) idle timer: if a standalone Ign-Off seat/wheel/defogger command
+            // woke IG3 without starting remote climate, tear down IG3 after 4s so the car can go back to sleep!
+            if (ig3RequestedByUs && !remoteClimateActive
+                    && lastRemoteIg3TouchMs > 0L
+                    && (now - lastRemoteIg3TouchMs) >= IG3_IDLE_RELEASE_MS) {
+                DiagLogger.logEvent("IG3-IDLE-RELEASE", "Standalone remote command completed; releasing IG3/TMU");
+                PowerDiagRecorder.record("IG3-IDLE-RELEASE", "4s idle timer elapsed after standalone IG3 command; releasing IG3/TMU");
+                releaseRemoteIg3AndTmuSession(out);
+                PowerDiagRecorder.armSleepWatchWindow("standalone_ig3_release");
+            }
+        } else {
+            startupTmuHygieneDone = true;
+            delayModeHygieneDone = false;
+            postReleaseHygieneUntilMs = 0L;
+            if (lastIgnOn || lastEvReady) {
+                ig3RequestedByUs = false;
+                lastRemoteIg3TouchMs = 0L;
+            }
+        }
+    }
+
+    private static boolean isZeroOrEmptyIg3(String raw) {
+        return raw == null || raw.isEmpty() || "0".equals(raw) || "-1".equals(raw);
     }
 
     private boolean applyBcmTeleHeatingOnly(boolean rearDefogOn, boolean wheelHeatOn) {
@@ -2619,6 +2948,7 @@ final class DirectCarServiceBridge {
     }
 
     private void ensureDatcVrActivityEnabled() {
+        lastCanTxCmdMs = System.currentTimeMillis();
         if (!datcVrEnabled) {
             if (callBoolWrite1(SVC_DATC, IFACE_DATC, "setVRActivity", true)) {
                 datcVrEnabled = true;

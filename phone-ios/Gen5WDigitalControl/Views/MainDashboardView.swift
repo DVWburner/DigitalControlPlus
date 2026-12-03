@@ -22,7 +22,9 @@ struct MainDashboardView: View {
     @State private var pendingSafetyConfirm: QueuedActionIntent? = nil
     @State private var pendingOfflineWarn: QueuedActionIntent? = nil
     @State private var remoteUrlDraft: String = ""
-    @State private var remoteTokenDraft: String = ""
+    @State private var passwordModalDraft: String = ""
+    @State private var activePasswordModalUrl: String? = nil
+    @State private var activePasswordModalIsInvalid: Bool = false
     @State private var nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
 
     private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
@@ -146,23 +148,72 @@ struct MainDashboardView: View {
         } message: {
             Text(shortOfflineWarningText)
         }
+        .alert(
+            "Private Server Password",
+            isPresented: Binding(
+                get: { activePasswordModalUrl != nil },
+                set: { if !$0 { activePasswordModalUrl = nil } }
+            )
+        ) {
+            SecureField("Server Password", text: $passwordModalDraft)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("Connect") {
+                if let targetUrl = activePasswordModalUrl {
+                    let cleanPw = passwordModalDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                    vault.setRemoteUrlOnly(targetUrl)
+                    vault.setServerPassword(cleanPw, forUrl: targetUrl)
+                    if bt.isConnected {
+                        bt.syncRemoteServerToCar(url: vault.remoteServerUrl, token: cleanPw)
+                    }
+                    remote.notifyCredentialsUpdated()
+                    activePasswordModalUrl = nil
+                }
+            }
+            if let targetUrl = activePasswordModalUrl, !vault.serverPassword(forUrl: targetUrl).isEmpty {
+                Button("Clear Password", role: .destructive) {
+                    vault.setServerPassword("", forUrl: targetUrl)
+                    if bt.isConnected {
+                        bt.syncRemoteServerToCar(url: vault.remoteServerUrl, token: "")
+                    }
+                    Task { _ = await remote.probeHealth(for: targetUrl) }
+                    activePasswordModalUrl = nil
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                activePasswordModalUrl = nil
+            }
+        } message: {
+            Text(
+                activePasswordModalIsInvalid
+                    ? "Incorrect server password — please try again."
+                    : "This server requires a password to connect."
+            )
+        }
         .onReceive(timer) { date in
             nowMs = Int64(date.timeIntervalSince1970 * 1000)
             vault.sweepExpiredLogItems(nowMs: nowMs)
         }
         .onAppear {
             remoteUrlDraft = vault.remoteServerUrl
-            remoteTokenDraft = vault.remoteAccountToken
             if vault.isRemoteServerConfigured {
+                Task { _ = await remote.probeHealth(for: vault.remoteServerUrl) }
                 remote.startPolling()
             }
         }
         .onChange(of: vault.remoteServerUrl) { newUrl in
             remoteUrlDraft = newUrl
             if newUrl.hasPrefix("https://") {
+                Task { _ = await remote.probeHealth(for: newUrl) }
                 remote.startPolling()
             } else {
                 remote.stopPolling()
+            }
+        }
+        .onChange(of: remote.passwordPromptServerUrl) { promptUrl in
+            if let url = promptUrl, !url.isEmpty {
+                presentPasswordModal(for: url, isInvalid: remote.passwordPromptIsIncorrectRetry)
+                remote.passwordPromptServerUrl = nil
             }
         }
     }
@@ -251,13 +302,18 @@ struct MainDashboardView: View {
                         }
                         Spacer()
                     } else {
-                        let dotColor: Color = !remote.remoteFallbackEnabled ? .gray : (wifiOnline ? .cyan : .orange)
+                        let authErr = remote.authErrorState
+                        let dotColor: Color = !remote.remoteFallbackEnabled
+                            ? .gray
+                            : (authErr != .none ? .red : (wifiOnline ? .cyan : .orange))
                         Circle().fill(dotColor).frame(width: 9, height: 9)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(
                                 !remote.remoteFallbackEnabled
                                     ? "Looking for car BT signal..."
-                                    : (wifiOnline ? "Car Available via Wi-Fi" : "Car Not Available on Wi-Fi")
+                                    : (authErr != .none
+                                        ? authErr.statusSummary
+                                        : (wifiOnline ? "Car Available via Wi-Fi" : "Car Not Available on Wi-Fi"))
                             )
                             .font(.footnote.bold())
                             .foregroundStyle(.white)
@@ -265,10 +321,21 @@ struct MainDashboardView: View {
                             Text(
                                 !remote.remoteFallbackEnabled
                                     ? "Wi-Fi queueing paused"
-                                    : (lastWifi > 0 ? "Checked in \(relativeAgoShort(lastWifi)) · 5m queue" : "No check-in yet · 5m queue")
+                                    : (authErr != .none
+                                        ? "\(vault.remoteServerUrl.replacingOccurrences(of: "https://", with: "")) · Private server"
+                                        : (lastWifi > 0 ? "Checked in \(relativeAgoShort(lastWifi)) · 5m queue" : "No check-in yet · 5m queue"))
                             )
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                        }
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if authErr != .none {
+                                presentPasswordModal(
+                                    for: vault.remoteServerUrl,
+                                    isInvalid: authErr == .invalidPassword
+                                )
+                            }
                         }
                         Spacer()
                         Button {
@@ -791,11 +858,24 @@ struct MainDashboardView: View {
                         Text("Wi-Fi Server: Disabled (Bluetooth-only mode)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    } else if remote.authErrorState != .none {
+                        let host = vault.remoteServerUrl.replacingOccurrences(of: "https://", with: "")
+                        Text("Wi-Fi Server: \(host) — \(remote.authErrorState.statusSummary)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .onTapGesture {
+                                presentPasswordModal(
+                                    for: vault.remoteServerUrl,
+                                    isInvalid: remote.authErrorState == .invalidPassword
+                                )
+                            }
                     } else {
                         let host = vault.remoteServerUrl.replacingOccurrences(of: "https://", with: "")
-                        let authLabel = vault.remoteAccountToken.isEmpty ? "Key Auth" : "Token Signed-In"
+                        let modeLabel = (remote.isKnownPrivateServer || !vault.remoteAccountToken.isEmpty)
+                            ? "Private Server"
+                            : "Open Server"
                         let seenLabel = lastWifi > 0 ? "checked in \(relativeAgoShort(lastWifi))" : "never checked in"
-                        Text("Wi-Fi Server: \(host) (\(wifiOnline ? "Online" : "Offline") · \(seenLabel) · \(authLabel))")
+                        Text("Wi-Fi Server: \(host) (\(wifiOnline ? "Online" : "Offline") · \(seenLabel) · \(modeLabel))")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -825,22 +905,15 @@ struct MainDashboardView: View {
                     .tint(.cyan.opacity(0.35))
                 }
 
-                SectionCard(title: "REMOTE WI-FI SERVER") {
-                    Text("https:// is assumed automatically (leave blank for Bluetooth-only):")
+                SectionCard(title: "DIGITAL CONTROL+ SERVER") {
+                    Text("https:// is assumed automatically (syncs to car automatically via Bluetooth):")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    TextField("your-server.example.com", text: $remoteUrlDraft)
+                    TextField("remote.example.com", text: $remoteUrlDraft)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .padding(10)
-                        .background(Color(red: 0.04, green: 0.07, blue: 0.13))
-                        .cornerRadius(8)
-
-                    SecureField("Optional Account / Bearer Token", text: $remoteTokenDraft)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .padding(9)
                         .background(Color(red: 0.04, green: 0.07, blue: 0.13))
                         .cornerRadius(8)
 
@@ -849,14 +922,9 @@ struct MainDashboardView: View {
                         .tint(.cyan)
 
                     Button {
-                        let clean = remoteUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let tok = clean.isEmpty ? "" : remoteTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        vault.setRemoteSettings(url: clean, token: tok)
-                        if bt.isConnected {
-                            bt.syncRemoteServerToCar(url: vault.remoteServerUrl, token: vault.remoteAccountToken)
-                        }
+                        connectRemoteServerFromDraft()
                     } label: {
-                        Text(bt.isConnected ? "Save & Sync Server to Car" : "Save Server Settings")
+                        Text(bt.isConnected ? "Connect & Sync Server to Car" : "Connect Server")
                             .font(.footnote.bold())
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 7)
@@ -864,11 +932,31 @@ struct MainDashboardView: View {
                     .buttonStyle(.borderedProminent)
                     .tint(.blue)
 
+                    if vault.isRemoteServerConfigured && (remote.isKnownPrivateServer || !vault.remoteAccountToken.isEmpty || remote.authErrorState != .none) {
+                        Button {
+                            presentPasswordModal(
+                                for: vault.remoteServerUrl,
+                                isInvalid: remote.authErrorState == .invalidPassword
+                            )
+                        } label: {
+                            Text(
+                                remote.authErrorState != .none
+                                    ? remote.authErrorState.statusSummary
+                                    : "Change / Clear Server Password..."
+                            )
+                            .font(.caption.bold())
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(remote.authErrorState != .none ? .orange : .cyan)
+                    }
+
                     if vault.isRemoteServerConfigured {
                         Button("Switch to Bluetooth-Only Mode", role: .destructive) {
                             remoteUrlDraft = ""
-                            remoteTokenDraft = ""
-                            vault.setRemoteSettings(url: "", token: "")
+                            vault.setRemoteUrlOnly("")
+                            remote.stopPolling()
                             if bt.isConnected {
                                 bt.syncRemoteServerToCar(url: "", token: "")
                             }
@@ -927,6 +1015,44 @@ struct MainDashboardView: View {
     }
 
     // MARK: - Helpers & Action Routing
+
+    private func presentPasswordModal(for rawUrl: String, isInvalid: Bool) {
+        let norm = KeychainVault.normalizeServerUrl(rawUrl)
+        guard !norm.isEmpty else { return }
+        passwordModalDraft = vault.serverPassword(forUrl: norm)
+        activePasswordModalIsInvalid = isInvalid
+        activePasswordModalUrl = norm
+    }
+
+    private func connectRemoteServerFromDraft() {
+        let normalized = KeychainVault.normalizeServerUrl(remoteUrlDraft)
+        remoteUrlDraft = normalized
+        vault.setRemoteUrlOnly(normalized)
+        if normalized.isEmpty {
+            remote.stopPolling()
+            if bt.isConnected {
+                bt.syncRemoteServerToCar(url: "", token: "")
+            }
+            return
+        }
+        if bt.isConnected {
+            bt.syncRemoteServerToCar(url: normalized, token: vault.serverPassword(forUrl: normalized))
+        }
+        Task {
+            let health = await remote.probeHealth(for: normalized)
+            if health.requiresPassword && vault.serverPassword(forUrl: normalized).isEmpty {
+                presentPasswordModal(for: normalized, isInvalid: false)
+            } else {
+                remote.notifyCredentialsUpdated()
+                if bt.isConnected {
+                    bt.syncRemoteServerToCar(url: normalized, token: vault.serverPassword(forUrl: normalized))
+                }
+                remote.lastRemoteFeedback = bt.isConnected
+                    ? "✓ Connected & synced server to car!"
+                    : "✓ Connected to Digital Control+ Server"
+            }
+        }
+    }
 
     private func ctrlButton(_ label: String, action: String, arg: String = "", tint: Color, confirm: Bool = false) -> some View {
         Button {

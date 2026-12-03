@@ -60,6 +60,7 @@ public final class PhoneMainActivity extends Activity
     private static final int REQ_BT_PERMS = 1001;
     private static final int REQ_SAVE_BACKUP_DOC = 1002;
     private static final int REQ_OPEN_BACKUP_DOC = 1003;
+    private static final int REQ_SAVE_CAR_DIAG_DOC = 1004;
 
     private static final int TAB_HOME = 0;
     private static final int TAB_CLIMATE = 1;
@@ -78,6 +79,7 @@ public final class PhoneMainActivity extends Activity
     private PhoneBtClient btClient;
     private PhoneEditionBridge.Controller remoteCtrl;
     private String pendingExportEncryptedJson;
+    private String pendingCarDiagReportText;
 
     private LinearLayout rootShell;
     private int currentTab = TAB_HOME;
@@ -158,11 +160,12 @@ public final class PhoneMainActivity extends Activity
     private TextView tvProfKeyFp;
     private TextView tvProfLogSummary;
     private TextView btnProfLogOpen;
+    private TextView btnProfSaveCarDiag;
     private EditText edProfServerUrl;
-    private EditText edProfServerToken;
     private CheckBox cbProfRemoteFallback;
     private CheckBox cbProfUseMiles;
     private TextView btnProfSaveServer;
+    private TextView btnProfManagePassword;
     private TextView btnProfClearServer;
     private TextView btnProfUnpairCar;
     private boolean suppressProfToggleCallback = false;
@@ -172,6 +175,7 @@ public final class PhoneMainActivity extends Activity
     private LinearLayout activeLogListContainer;
     private String lastDialogLogSig = "";
     private AlertDialog activeSasDialog;
+    private AlertDialog activePasswordDialog;
 
     private VehicleSnapshot snapshot = VehicleSnapshot.empty();
     private boolean btConnected = false;
@@ -224,6 +228,9 @@ public final class PhoneMainActivity extends Activity
             btClient.start();
         }
         if (PhoneEditionBridge.REMOTE_ENABLED) {
+            if (store.isRemoteServerConfigured()) {
+                remoteCtrl.probeServerHealth(store.getRemoteServerUrl(), null);
+            }
             remoteCtrl.startPollingIfNeeded();
         }
         uiHandler.removeCallbacks(uiTickRunnable);
@@ -329,6 +336,9 @@ public final class PhoneMainActivity extends Activity
         }
         Toast.makeText(this, "Paired with " + carName + "!", Toast.LENGTH_SHORT).show();
         if (PhoneEditionBridge.REMOTE_ENABLED) {
+            if (store.isRemoteServerConfigured()) {
+                remoteCtrl.probeServerHealth(store.getRemoteServerUrl(), null);
+            }
             remoteCtrl.startPollingIfNeeded();
         }
         populateProfileFieldsFromStore();
@@ -357,6 +367,29 @@ public final class PhoneMainActivity extends Activity
         updateProfileDynamicLabels();
         if (activeLogDialog != null && activeLogDialog.isShowing()) {
             refreshCommandLogDialogInPlace(true);
+        }
+    }
+
+    @Override
+    public void onRemoteServerSyncedFromCar(String remoteUrl, String remotePassword) {
+        if (PhoneEditionBridge.REMOTE_ENABLED) {
+            if (remoteUrl == null || remoteUrl.isEmpty()) {
+                remoteCtrl.stopPolling();
+            } else {
+                remoteCtrl.notifyCredentialsUpdated();
+                remoteCtrl.probeServerHealth(remoteUrl, null);
+            }
+        }
+        populateProfileFieldsFromStore();
+        updateAllSections(false);
+    }
+
+    @Override
+    public void onServerPasswordRequired(boolean isIncorrectPassword, String serverUrl) {
+        updateConnectionHeader();
+        updateProfileDynamicLabels();
+        if (!isFinishing()) {
+            showServerPasswordDialog(serverUrl, isIncorrectPassword);
         }
     }
 
@@ -546,6 +579,17 @@ public final class PhoneMainActivity extends Activity
         tvToastBanner.setVisibility(View.GONE);
         connStrip.addView(tvToastBanner);
 
+        connStrip.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!btConnected && store.isRemoteServerConfigured()
+                        && remoteCtrl.getAuthErrorState() != RemoteEnvelope.AUTH_NONE) {
+                    showServerPasswordDialog(
+                            store.getRemoteServerUrl(),
+                            remoteCtrl.getAuthErrorState() == RemoteEnvelope.AUTH_INVALID_PASSWORD);
+                }
+            }
+        });
         topSection.addView(connStrip);
         rootShell.addView(topSection);
 
@@ -1010,34 +1054,34 @@ public final class PhoneMainActivity extends Activity
             }
         });
         logCard.addView(btnProfLogOpen);
+
+        btnProfSaveCarDiag = makeButton("Save Car Power Diagnostics (via BT)...", 0xFF065F46, 0xFF10B981);
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        diagLp.setMargins(0, dp(6), 0, 0);
+        btnProfSaveCarDiag.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                downloadAndSaveCarDiagnosticsOverBt();
+            }
+        });
+        logCard.addView(btnProfSaveCarDiag, diagLp);
         page.addView(logCard);
 
-        // 3. Remote Server & Signed-In Token Card
-        LinearLayout serverCard = makeCard("REMOTE WI-FI SERVER");
-        serverCard.addView(makeText("Server Domain or URL (https:// is added automatically; blank for BT-only):", 11.5f, 0xFF94A3B8, false));
+        // 3. Remote Server Card (Automatic Open / Private Discovery — No Upfront Token Needed)
+        LinearLayout serverCard = makeCard("DIGITAL CONTROL+ SERVER");
+        serverCard.addView(makeText(
+                "Server Domain or URL (https:// is added automatically; syncs to car automatically via Bluetooth):",
+                11.5f, 0xFF94A3B8, false));
         edProfServerUrl = new EditText(this);
         edProfServerUrl.setSingleLine(true);
         edProfServerUrl.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         edProfServerUrl.setFocusable(true);
         edProfServerUrl.setFocusableInTouchMode(true);
-        edProfServerUrl.setHint("your-server.example.com");
+        edProfServerUrl.setHint("remote.example.com");
         edProfServerUrl.setTextColor(0xFFFFFFFF);
         edProfServerUrl.setHintTextColor(0xFF475569);
         serverCard.addView(edProfServerUrl);
-
-        TextView tokLbl = makeText("Optional Account / Server Bearer Token:", 11.5f, 0xFF94A3B8, false);
-        tokLbl.setPadding(0, dp(8), 0, 0);
-        serverCard.addView(tokLbl);
-
-        edProfServerToken = new EditText(this);
-        edProfServerToken.setSingleLine(true);
-        edProfServerToken.setFocusable(true);
-        edProfServerToken.setFocusableInTouchMode(true);
-        edProfServerToken.setHint("Optional token");
-        edProfServerToken.setTextColor(0xFFFFFFFF);
-        edProfServerToken.setHintTextColor(0xFF475569);
-        edProfServerToken.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        serverCard.addView(edProfServerToken);
 
         cbProfRemoteFallback = new CheckBox(this);
         cbProfRemoteFallback.setText("Allow queueing commands over Wi-Fi when BT is out of range");
@@ -1052,7 +1096,7 @@ public final class PhoneMainActivity extends Activity
         });
         serverCard.addView(cbProfRemoteFallback);
 
-        btnProfSaveServer = makeButton("Save Server Settings", 0xFF0C4A6E, 0xFF38BDF8);
+        btnProfSaveServer = makeButton("Connect Server", 0xFF0C4A6E, 0xFF38BDF8);
         LinearLayout.LayoutParams saveLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         saveLp.setMargins(0, dp(6), 0, 0);
@@ -1064,6 +1108,24 @@ public final class PhoneMainActivity extends Activity
         });
         serverCard.addView(btnProfSaveServer, saveLp);
 
+        btnProfManagePassword = makeButton("Change / Clear Server Password...", BG_SUBTLE, 0xFF334155);
+        LinearLayout.LayoutParams pwLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pwLp.setMargins(0, dp(6), 0, 0);
+        btnProfManagePassword.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String targetUrl = RemoteEnvelope.normalizeServerUrl(edProfServerUrl.getText().toString());
+                if (targetUrl.isEmpty()) targetUrl = store.getRemoteServerUrl();
+                if (!targetUrl.isEmpty()) {
+                    showServerPasswordDialog(
+                            targetUrl,
+                            remoteCtrl.getAuthErrorState() == RemoteEnvelope.AUTH_INVALID_PASSWORD);
+                }
+            }
+        });
+        serverCard.addView(btnProfManagePassword, pwLp);
+
         btnProfClearServer = makeButton("Switch to Bluetooth-Only Mode", BG_SUBTLE, 0xFF475569);
         LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1072,7 +1134,6 @@ public final class PhoneMainActivity extends Activity
             @Override
             public void onClick(View v) {
                 edProfServerUrl.setText("");
-                edProfServerToken.setText("");
                 saveProfileServerSettings();
             }
         });
@@ -1206,11 +1267,17 @@ public final class PhoneMainActivity extends Activity
             }
         } else {
             boolean remActive = remoteCtrl.isRemoteFallbackActive();
+            int authErr = remoteCtrl.getAuthErrorState();
             if (!remActive) {
                 visualKey = 2;
                 tvConnDot.setTextColor(0xFF94A3B8);
                 setTextIfChanged(tvConnPrimary, "Looking for car BT signal...");
                 setTextIfChanged(tvConnSecondary, "Wi-Fi queueing paused");
+            } else if (authErr != RemoteEnvelope.AUTH_NONE) {
+                visualKey = 5;
+                tvConnDot.setTextColor(0xFFF87171);
+                setTextIfChanged(tvConnPrimary, RemoteEnvelope.formatAuthStatusSummary(authErr));
+                setTextIfChanged(tvConnSecondary, store.getRemoteServerUrl().replace("https://", "") + " \u00B7 Private server");
             } else if (wifiOnline) {
                 visualKey = 3;
                 tvConnDot.setTextColor(0xFF38BDF8);
@@ -1237,6 +1304,8 @@ public final class PhoneMainActivity extends Activity
                 styleBox(connStrip, 0xFF06281E, 0xFF10B981, dp(12));
             } else if (visualKey == 3) {
                 styleBox(connStrip, 0xFF0A2239, 0xFF38BDF8, dp(12));
+            } else if (visualKey == 5) {
+                styleBox(connStrip, 0xFF2B1219, 0xFFEF4444, dp(12));
             } else {
                 styleBox(connStrip, BG_SURFACE, BORDER_ACCENT, dp(12));
             }
@@ -1576,7 +1645,6 @@ public final class PhoneMainActivity extends Activity
         if (edProfServerUrl == null) return;
         suppressProfToggleCallback = true;
         edProfServerUrl.setText(store.getRemoteServerUrl());
-        edProfServerToken.setText(store.getRemoteAccountToken());
         cbProfRemoteFallback.setChecked(remoteCtrl.isRemoteFallbackActive());
         cbProfUseMiles.setChecked(store.isUseMiles());
         suppressProfToggleCallback = false;
@@ -1591,16 +1659,23 @@ public final class PhoneMainActivity extends Activity
                 : "No Vehicle Paired Yet");
         setTextIfChanged(tvProfBtStatus, "Bluetooth: " + (btConnected ? "Connected (Encrypted)" : btStatusLine));
 
-        if (!store.isRemoteServerConfigured()) {
+        boolean remCfg = store.isRemoteServerConfigured();
+        int authErr = remoteCtrl.getAuthErrorState();
+        if (!remCfg) {
             setTextIfChanged(tvProfWifiStatus, "Wi-Fi Server: Disabled (Bluetooth-only mode)");
+        } else if (authErr != RemoteEnvelope.AUTH_NONE) {
+            String host = store.getRemoteServerUrl().replace("https://", "");
+            setTextIfChanged(tvProfWifiStatus, "Wi-Fi Server: " + host + " \u2014 "
+                    + RemoteEnvelope.formatAuthStatusSummary(authErr));
         } else {
             long lastWifi = remoteCtrl.getLastCarWifiCheckInMs();
             boolean online = remoteCtrl.isCarWifiRecentlyOnline();
             String host = store.getRemoteServerUrl().replace("https://", "");
-            String authTag = store.getRemoteAccountToken().isEmpty() ? "Key Auth" : "Token Signed-In";
+            boolean hasPw = !store.getRemoteAccountToken().isEmpty() || remoteCtrl.isKnownPrivateServer();
+            String modeTag = hasPw ? "Private Server" : "Open Server";
             String seenTag = lastWifi <= 0L ? "never checked in" : ("checked in " + formatRelativeAgoShort(lastWifi));
             setTextIfChanged(tvProfWifiStatus, "Wi-Fi Server: " + host + " (" + (online ? "Online" : "Offline")
-                    + " \u00B7 " + seenTag + " \u00B7 " + authTag + ")");
+                    + " \u00B7 " + seenTag + " \u00B7 " + modeTag + ")");
         }
 
         setTextIfChanged(tvProfKeyFp, "Phone Security Key: " + store.getKeyFingerprintShort()
@@ -1616,31 +1691,151 @@ public final class PhoneMainActivity extends Activity
             setTextIfChanged(btnProfLogOpen, "View Command Log (" + log.size() + ")");
         }
 
-        setTextIfChanged(btnProfSaveServer, btConnected ? "Save & Sync Server to Car" : "Save Server Settings");
-        btnProfClearServer.setVisibility(store.isRemoteServerConfigured() ? View.VISIBLE : View.GONE);
+        setTextIfChanged(btnProfSaveServer, btConnected ? "Connect & Sync Server to Car" : "Connect Server");
+        if (btnProfSaveCarDiag != null) {
+            btnProfSaveCarDiag.setAlpha(btConnected ? 1.0f : 0.45f);
+            setTextIfChanged(btnProfSaveCarDiag,
+                    btConnected
+                            ? "Save Car Power Diagnostics (via BT)..."
+                            : "Save Car Power Diagnostics (Connect BT or Use USB)");
+        }
+        if (btnProfManagePassword != null) {
+            boolean showPwManage = remCfg && (remoteCtrl.isKnownPrivateServer()
+                    || !store.getRemoteAccountToken().isEmpty()
+                    || authErr != RemoteEnvelope.AUTH_NONE);
+            btnProfManagePassword.setVisibility(showPwManage ? View.VISIBLE : View.GONE);
+            setTextIfChanged(btnProfManagePassword,
+                    authErr != RemoteEnvelope.AUTH_NONE
+                            ? RemoteEnvelope.formatAuthStatusSummary(authErr)
+                            : "Change / Clear Server Password...");
+        }
+        btnProfClearServer.setVisibility(remCfg ? View.VISIBLE : View.GONE);
         btnProfUnpairCar.setVisibility(paired ? View.VISIBLE : View.GONE);
     }
 
     private void saveProfileServerSettings() {
-        String normalized = RemoteEnvelope.normalizeServerUrl(edProfServerUrl.getText().toString());
-        String tok = edProfServerToken.getText().toString().trim();
+        final String normalized = RemoteEnvelope.normalizeServerUrl(edProfServerUrl.getText().toString());
         edProfServerUrl.setText(normalized);
         store.setRemoteServerUrl(normalized);
-        store.setRemoteAccountToken(normalized.isEmpty() ? "" : tok);
         if (normalized.isEmpty()) {
             remoteCtrl.stopPolling();
-        } else {
-            remoteCtrl.startPollingIfNeeded();
+            if (btConnected) {
+                btClient.syncRemoteServerToCar("", "");
+            }
+            Toast.makeText(this, "Switched to Bluetooth-only mode", Toast.LENGTH_SHORT).show();
+            updateAllSections(false);
+            return;
         }
+
         if (btConnected) {
-            btClient.syncRemoteServerToCar(store.getRemoteServerUrl(), store.getRemoteAccountToken());
+            btClient.syncRemoteServerToCar(normalized, store.getServerPasswordForUrl(normalized));
         }
-        Toast.makeText(this,
-                normalized.isEmpty()
-                        ? "Switched to Bluetooth-only mode"
-                        : (btConnected ? "Saved & synced server to car!" : "Saved server settings"),
-                Toast.LENGTH_SHORT).show();
+        setFeedback("Checking " + normalized.replace("https://", "") + "...");
         updateAllSections(false);
+
+        remoteCtrl.probeServerHealth(normalized, new PhoneEditionBridge.HealthCallback() {
+            @Override
+            public void onHealthChecked(PhoneEditionBridge.HealthCheckResult result) {
+                if (result != null && result.requiresPassword
+                        && store.getServerPasswordForUrl(normalized).isEmpty()) {
+                    updateAllSections(false);
+                    showServerPasswordDialog(normalized, false);
+                } else {
+                    remoteCtrl.notifyCredentialsUpdated();
+                    if (btConnected) {
+                        btClient.syncRemoteServerToCar(normalized, store.getServerPasswordForUrl(normalized));
+                    }
+                    setFeedback(btConnected
+                            ? "\u2713 Connected & synced server to car!"
+                            : "\u2713 Connected to Digital Control+ Server");
+                    updateAllSections(false);
+                }
+            }
+        });
+    }
+
+    private void showServerPasswordDialog(final String serverUrl, final boolean isIncorrectRetry) {
+        final String normUrl = RemoteEnvelope.normalizeServerUrl(serverUrl);
+        if (normUrl.isEmpty()) return;
+        if (activePasswordDialog != null && activePasswordDialog.isShowing()) {
+            activePasswordDialog.dismiss();
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(14), dp(18), dp(8));
+
+        box.addView(makeText(
+                isIncorrectRetry
+                        ? "Incorrect server password \u2014 please try again."
+                        : "This server requires a password to connect.",
+                13.5f, isIncorrectRetry ? 0xFFFCA5A5 : 0xFFE2E8F0, true));
+
+        TextView hostTv = makeText(normUrl.replace("https://", ""), 12f, 0xFF7DD3FC, false);
+        hostTv.setPadding(0, dp(4), 0, dp(10));
+        box.addView(hostTv);
+
+        final EditText pwEd = new EditText(this);
+        pwEd.setSingleLine(true);
+        pwEd.setHint("Server Password");
+        pwEd.setTextColor(0xFFFFFFFF);
+        pwEd.setHintTextColor(0xFF64748B);
+        pwEd.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pwEd.setText(store.getServerPasswordForUrl(normUrl));
+        box.addView(pwEd);
+
+        final CheckBox showPwCb = new CheckBox(this);
+        showPwCb.setText("Show password");
+        showPwCb.setTextColor(0xFF94A3B8);
+        showPwCb.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                pwEd.setInputType(isChecked
+                        ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                        : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+                pwEd.setSelection(pwEd.getText().length());
+            }
+        });
+        box.addView(showPwCb);
+
+        AlertDialog.Builder b = new AlertDialog.Builder(this)
+                .setTitle("Private Server Password")
+                .setView(box)
+                .setPositiveButton("Connect", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        String pw = pwEd.getText().toString().trim();
+                        store.setRemoteServerUrl(normUrl);
+                        store.setServerPasswordForUrl(normUrl, pw);
+                        if (btConnected) {
+                            btClient.syncRemoteServerToCar(normUrl, pw);
+                        }
+                        remoteCtrl.notifyCredentialsUpdated();
+                        setFeedback(btConnected
+                                ? "\u2713 Server password saved & synced to car"
+                                : "\u2713 Server password saved");
+                        populateProfileFieldsFromStore();
+                        updateAllSections(false);
+                    }
+                })
+                .setNegativeButton("Cancel", null);
+
+        if (!store.getServerPasswordForUrl(normUrl).isEmpty()) {
+            b.setNeutralButton("Clear Password", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface dialog, int which) {
+                    store.setServerPasswordForUrl(normUrl, "");
+                    if (btConnected) {
+                        btClient.syncRemoteServerToCar(normUrl, "");
+                    }
+                    remoteCtrl.probeServerHealth(normUrl, null);
+                    populateProfileFieldsFromStore();
+                    updateAllSections(false);
+                }
+            });
+        }
+        activePasswordDialog = b.create();
+        activePasswordDialog.show();
     }
 
     // ---- User-Friendly Command Activity Log Dialog ----
@@ -2135,6 +2330,43 @@ public final class PhoneMainActivity extends Activity
         }
     }
 
+    private void downloadAndSaveCarDiagnosticsOverBt() {
+        if (!btConnected) {
+            Toast.makeText(this,
+                    "Connect via Bluetooth to pull logs to your phone, or plug any FAT32 USB stick into the car to auto-export!",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        setFeedback("Pulling power & system diagnostics from car...");
+        updateConnectionHeader();
+        btClient.fetchCarDiagnostics(new PhoneBtClient.DiagnosticsCallback() {
+            @Override
+            public void onDiagnosticsReceived(boolean ok, String reportOrError) {
+                if (!ok || reportOrError == null || reportOrError.isEmpty()) {
+                    setFeedback("\u26A0 " + (reportOrError == null ? "Failed pulling car logs" : reportOrError));
+                    updateConnectionHeader();
+                    Toast.makeText(PhoneMainActivity.this,
+                            reportOrError == null ? "Failed pulling car logs" : reportOrError,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                pendingCarDiagReportText = reportOrError;
+                setFeedback("\u2713 Downloaded car logs (" + (reportOrError.length() / 1024) + " KB) — choose where to save");
+                updateConnectionHeader();
+                try {
+                    String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
+                    Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("text/plain");
+                    intent.putExtra(Intent.EXTRA_TITLE, "digital-control-car-diag-" + stamp + ".txt");
+                    startActivityForResult(intent, REQ_SAVE_CAR_DIAG_DOC);
+                } catch (Throwable t) {
+                    Toast.makeText(PhoneMainActivity.this, "File picker error: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
     private void launchOpenBackupDocumentPicker() {
         try {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -2172,6 +2404,26 @@ public final class PhoneMainActivity extends Activity
                 Toast.makeText(this, "Backup saved!", Toast.LENGTH_SHORT).show();
             } catch (Throwable t) {
                 Toast.makeText(this, "Failed writing file: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        } else if (requestCode == REQ_SAVE_CAR_DIAG_DOC) {
+            final String report = pendingCarDiagReportText;
+            pendingCarDiagReportText = null;
+            if (report == null || report.isEmpty()) return;
+            try {
+                OutputStream os = getContentResolver().openOutputStream(uri);
+                if (os != null) {
+                    try {
+                        os.write(report.getBytes(CryptoBox.UTF8));
+                        os.flush();
+                    } finally {
+                        os.close();
+                    }
+                }
+                setFeedback("\u2713 Car diagnostic report saved!");
+                updateConnectionHeader();
+                Toast.makeText(this, "Saved car diagnostic report!", Toast.LENGTH_SHORT).show();
+            } catch (Throwable t) {
+                Toast.makeText(this, "Failed writing diagnostic file: " + t.getMessage(), Toast.LENGTH_LONG).show();
             }
         } else if (requestCode == REQ_OPEN_BACKUP_DOC) {
             try {

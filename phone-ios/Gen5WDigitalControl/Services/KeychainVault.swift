@@ -12,6 +12,7 @@ import UIKit
 final class KeychainVault: ObservableObject {
     static let backupFormatId = "GEN5W-KEY-BACKUP-V1"
     private static let keychainAccount = "com.gen5w.digitalcontrol.phonePrivKeyV1"
+    private static let keychainServerPasswordsAccount = "com.gen5w.digitalcontrol.serverPasswordsV1"
     private static let localBackupFilename = "gen5w-security-key.g5wkey"
 
     private static let defaultRemoteUrl = ""
@@ -82,6 +83,7 @@ final class KeychainVault: ObservableObject {
         if !phonePrivRaw.isEmpty {
             saveKeychainPrivateKey(phonePrivRaw, allowAppleBackup: enabled)
         }
+        saveKeychainServerPasswords(readKeychainServerPasswords(), allowAppleBackup: enabled)
     }
 
     private func loadOrCreateIdentity() {
@@ -116,7 +118,21 @@ final class KeychainVault: ObservableObject {
         pairedAtMs = Int64(defaults.integer(forKey: "paired_at_ms"))
         pairingGrantSigB64 = defaults.string(forKey: "pairing_grant_sig") ?? ""
         remoteServerUrl = defaults.string(forKey: "remote_url") ?? Self.defaultRemoteUrl
-        remoteAccountToken = defaults.string(forKey: "remote_account_token") ?? ""
+        let legacyTok = defaults.string(forKey: "remote_account_token") ?? ""
+        if !remoteServerUrl.isEmpty {
+            let savedKeychainPw = serverPassword(forUrl: remoteServerUrl)
+            if !savedKeychainPw.isEmpty {
+                remoteAccountToken = savedKeychainPw
+            } else if !legacyTok.isEmpty {
+                remoteAccountToken = legacyTok
+                setServerPassword(legacyTok, forUrl: remoteServerUrl)
+                defaults.removeObject(forKey: "remote_account_token")
+            } else {
+                remoteAccountToken = ""
+            }
+        } else {
+            remoteAccountToken = ""
+        }
         if defaults.object(forKey: "use_miles") != nil {
             useMiles = defaults.bool(forKey: "use_miles")
         }
@@ -146,8 +162,8 @@ final class KeychainVault: ObservableObject {
         defaults.set(Int(pairedAtMs), forKey: "paired_at_ms")
         defaults.set(grantSigB64, forKey: "pairing_grant_sig")
         let normRemote = Self.normalizeServerUrl(remoteUrl)
-        if !normRemote.isEmpty {
-            setRemoteSettings(url: normRemote, token: remoteAccountToken)
+        if !normRemote.isEmpty && !isRemoteServerConfigured {
+            setRemoteUrlOnly(normRemote)
         }
     }
 
@@ -181,6 +197,45 @@ final class KeychainVault: ObservableObject {
         defaults.removeObject(forKey: "cached_snapshot")
     }
 
+    func setRemoteUrlOnly(_ url: String) {
+        let normalized = Self.normalizeServerUrl(url)
+        if normalized.isEmpty {
+            remoteServerUrl = ""
+            remoteAccountToken = ""
+            defaults.removeObject(forKey: "remote_url")
+            defaults.removeObject(forKey: "remote_account_token")
+            return
+        }
+        remoteServerUrl = normalized
+        defaults.set(normalized, forKey: "remote_url")
+        remoteAccountToken = serverPassword(forUrl: normalized)
+    }
+
+    func serverPassword(forUrl url: String) -> String {
+        let normalized = Self.normalizeServerUrl(url)
+        guard !normalized.isEmpty else { return "" }
+        let map = readKeychainServerPasswords()
+        return (map[normalized] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func setServerPassword(_ password: String, forUrl url: String) {
+        let normalized = Self.normalizeServerUrl(url)
+        let clean = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !normalized.isEmpty {
+            var map = readKeychainServerPasswords()
+            if clean.isEmpty {
+                map.removeValue(forKey: normalized)
+            } else {
+                map[normalized] = clean
+            }
+            saveKeychainServerPasswords(map)
+        }
+        if normalized == remoteServerUrl {
+            remoteAccountToken = clean
+        }
+        defaults.removeObject(forKey: "remote_account_token")
+    }
+
     func setRemoteSettings(url: String, token: String) {
         let normalized = Self.normalizeServerUrl(url)
         if normalized.isEmpty {
@@ -192,8 +247,7 @@ final class KeychainVault: ObservableObject {
         }
         remoteServerUrl = normalized
         defaults.set(normalized, forKey: "remote_url")
-        remoteAccountToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        defaults.set(remoteAccountToken, forKey: "remote_account_token")
+        setServerPassword(token, forUrl: normalized)
     }
 
     func saveSnapshot(_ snap: VehicleTelemetrySnapshot) {
@@ -557,6 +611,45 @@ final class KeychainVault: ObservableObject {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: Self.keychainAccount,
             kSecValueData as String: raw,
+            kSecAttrAccessible as String: accessibility
+        ]
+        SecItemAdd(addQuery as CFDictionary, nil)
+    }
+
+    private func readKeychainServerPasswords() -> [String: String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.keychainServerPasswordsAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else {
+            return [:]
+        }
+        return dict
+    }
+
+    private func saveKeychainServerPasswords(_ map: [String: String], allowAppleBackup: Bool? = nil) {
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.keychainServerPasswordsAccount
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+        guard !map.isEmpty, let data = try? JSONSerialization.data(withJSONObject: map) else {
+            return
+        }
+        let backupFlag = allowAppleBackup ?? appleBackupEnabled
+        let accessibility = backupFlag
+            ? kSecAttrAccessibleAfterFirstUnlock
+            : kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: Self.keychainServerPasswordsAccount,
+            kSecValueData as String: data,
             kSecAttrAccessible as String: accessibility
         ]
         SecItemAdd(addQuery as CFDictionary, nil)

@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Version = "1.1.0"
+$Version = "1.1.4"
 $ModId = "gen5w-digital-control"
 $NemesisPkgId = "gen5w.digitalcontrol"
 $ModDisplayName = "Digital Control+"
