@@ -1,4 +1,4 @@
-# Digital Control+ (`gen5w.digitalcontrol`) — v1.1.4
+# Digital Control+ (`gen5w.digitalcontrol`) — v1.1.6
 
 > [!NOTE]
 > **AI-Generated Project Notice:** This entire project — including the Gen5W Android 4.4.2 head-unit application, root Binder/CAN service daemon, Android & iOS companion apps, cryptographic protocol, packaging scripts, and documentation — was **built with AI (Google Antigravity)**. Please review the source code and test carefully on your vehicle.

@@ -448,10 +448,15 @@ public final class PhoneMainActivity extends Activity
         }
         if (confirmSafetyFirst) {
             String via = btConnected ? "via Bluetooth" : "via Wi-Fi Server";
+            boolean isHatchOpen = "trunk_open".equals(action);
+            String msg = isHatchOpen
+                    ? ("Send 'Open Hatch' " + via
+                            + "?\n\nNote: This app cannot close the hatch afterward due to a vehicle safety restriction. You will need to close it manually using the tailgate button, dash button, or key fob.")
+                    : ("Send '" + label + "' " + via + "?");
             new AlertDialog.Builder(this)
                     .setTitle(label + "?")
-                    .setMessage("Send '" + label + "' " + via + "?")
-                    .setPositiveButton("Send", new DialogInterface.OnClickListener() {
+                    .setMessage(msg)
+                    .setPositiveButton(isHatchOpen ? "Open Hatch" : "Send", new DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(DialogInterface dialog, int which) {
                             checkOfflineAndDispatch(action, arg, theme, label);
@@ -868,7 +873,7 @@ public final class PhoneMainActivity extends Activity
         ctrlGroup.setOrientation(LinearLayout.VERTICAL);
         interactiveControlContainers.add(ctrlGroup);
 
-        // 1. Doors & Hatch (Open/Close only — no height/speed clutter)
+        // 1. Doors & Hatch (Open Hatch only — PTG ECU blocks remote AVN close)
         LinearLayout accessCard = makeCard("DOORS & HATCH");
         LinearLayout ar1 = makeRow(dp(8));
         addCtrlBtn(ar1, "Lock Doors", "door_lock", "", 0xFF10B981, false);
@@ -877,7 +882,6 @@ public final class PhoneMainActivity extends Activity
 
         LinearLayout ar2 = makeRow(dp(0));
         addCtrlBtn(ar2, "Open Hatch", "trunk_open", "", 0xFF0284C7, true);
-        addCtrlBtn(ar2, "Close Hatch", "trunk_close", "", 0xFF334155, true);
         accessCard.addView(ar2);
         ctrlGroup.addView(accessCard);
 
@@ -1215,22 +1219,31 @@ public final class PhoneMainActivity extends Activity
     private void updateConnectionHeader() {
         boolean paired = store.isCarPaired();
         boolean remConfigured = store.isRemoteServerConfigured();
-        boolean wifiOnline = remConfigured && remoteCtrl.isCarWifiRecentlyOnline();
+        boolean serverReachable = remConfigured && remoteCtrl.isServerReachable();
+        boolean wifiOnline = remConfigured && serverReachable && remoteCtrl.isCarWifiRecentlyOnline();
         long lastWifiMs = remoteCtrl.getLastCarWifiCheckInMs();
 
         setTextIfChanged(tvHeaderVehicle, paired ? store.getPairedCarName() : "Not paired yet");
 
-        // When connected over Bluetooth, hide verbose Wi-Fi status and only show small "(Wi-Fi ●)" pill if configured
+        // When connected over Bluetooth, hide verbose Wi-Fi status and only show small "(Wi-Fi ●)" pill if configured:
+        //   Green = car connected to server, Blue = phone connected to server (car offline), Dark = server unreachable
         if (btConnected && remConfigured) {
             if (tvWifiCompactPill.getVisibility() != View.VISIBLE) {
                 tvWifiCompactPill.setVisibility(View.VISIBLE);
             }
-            int pillState = wifiOnline ? 1 : (lastWifiMs > 0L ? 0 : -1);
+            int pillState = wifiOnline ? 2 : (serverReachable ? 1 : 0);
             if (lastWifiPillState != pillState) {
                 lastWifiPillState = pillState;
-                int dotColor = wifiOnline ? 0xFF34D399 : (lastWifiMs > 0L ? 0xFFF59E0B : 0xFF64748B);
-                tvWifiCompactPill.setTextColor(dotColor);
-                styleBox(tvWifiCompactPill, 0xFF0A1426, dotColor, dp(999));
+                if (pillState == 2) {
+                    tvWifiCompactPill.setTextColor(0xFF34D399);
+                    styleBox(tvWifiCompactPill, 0xFF06281E, 0xFF10B981, dp(999));
+                } else if (pillState == 1) {
+                    tvWifiCompactPill.setTextColor(0xFF38BDF8);
+                    styleBox(tvWifiCompactPill, 0xFF0A2239, 0xFF38BDF8, dp(999));
+                } else {
+                    tvWifiCompactPill.setTextColor(0xFF64748B);
+                    styleBox(tvWifiCompactPill, 0xFF0F172A, 0xFF334155, dp(999));
+                }
             }
             setTextIfChanged(tvWifiCompactPill, "Wi-Fi \u25CF");
         } else {
@@ -1239,7 +1252,8 @@ public final class PhoneMainActivity extends Activity
             }
         }
 
-        // Main connection strip
+        // Main connection strip:
+        //   Green = car connected (Bluetooth OR Wi-Fi), Blue = server reachable but car offline, Dark = offline/unreachable
         int visualKey;
         if (btConnected) {
             visualKey = 10;
@@ -1270,7 +1284,7 @@ public final class PhoneMainActivity extends Activity
             int authErr = remoteCtrl.getAuthErrorState();
             if (!remActive) {
                 visualKey = 2;
-                tvConnDot.setTextColor(0xFF94A3B8);
+                tvConnDot.setTextColor(0xFF64748B);
                 setTextIfChanged(tvConnPrimary, "Looking for car BT signal...");
                 setTextIfChanged(tvConnSecondary, "Wi-Fi queueing paused");
             } else if (authErr != RemoteEnvelope.AUTH_NONE) {
@@ -1280,32 +1294,48 @@ public final class PhoneMainActivity extends Activity
                 setTextIfChanged(tvConnSecondary, store.getRemoteServerUrl().replace("https://", "") + " \u00B7 Private server");
             } else if (wifiOnline) {
                 visualKey = 3;
-                tvConnDot.setTextColor(0xFF38BDF8);
-                setTextIfChanged(tvConnPrimary, "Car Available via Wi-Fi");
+                tvConnDot.setTextColor(0xFF34D399);
+                setTextIfChanged(tvConnPrimary, "Car Connected via Wi-Fi");
                 setTextIfChanged(tvConnSecondary, "No BT \u00B7 Checked in " + formatRelativeAgoShort(lastWifiMs));
-            } else {
+            } else if (serverReachable) {
                 visualKey = 4;
-                tvConnDot.setTextColor(0xFFF59E0B);
+                tvConnDot.setTextColor(0xFF38BDF8);
                 setTextIfChanged(tvConnPrimary, "Car Not Available on Wi-Fi");
                 setTextIfChanged(tvConnSecondary, lastWifiMs > 0L
-                        ? ("Last check-in " + formatRelativeAgoShort(lastWifiMs) + " \u00B7 Commands still queue (5m)")
-                        : "No Wi-Fi check-in yet \u00B7 Commands still queue (5m)");
+                        ? ("Server online \u00B7 Last car check-in " + formatRelativeAgoShort(lastWifiMs))
+                        : "Server online \u00B7 Waiting for car check-in");
+            } else {
+                visualKey = 6;
+                tvConnDot.setTextColor(0xFF64748B);
+                setTextIfChanged(tvConnPrimary, "Wi-Fi Server Offline");
+                setTextIfChanged(tvConnSecondary, "Phone cannot reach server right now");
             }
             if (btnQuickRemoteMode.getVisibility() != View.VISIBLE) {
                 btnQuickRemoteMode.setVisibility(View.VISIBLE);
             }
             setTextIfChanged(btnQuickRemoteMode, remActive ? "Wi-Fi ON" : "Wi-Fi OFF");
-            styleBox(btnQuickRemoteMode, remActive ? 0xFF0C4A6E : BG_SUBTLE, remActive ? 0xFF38BDF8 : 0xFF475569, dp(999));
+            if (!remActive || !serverReachable) {
+                btnQuickRemoteMode.setTextColor(0xFF94A3B8);
+                styleBox(btnQuickRemoteMode, BG_SUBTLE, 0xFF334155, dp(999));
+            } else if (wifiOnline) {
+                btnQuickRemoteMode.setTextColor(0xFF34D399);
+                styleBox(btnQuickRemoteMode, 0xFF064E3B, 0xFF10B981, dp(999));
+            } else {
+                btnQuickRemoteMode.setTextColor(0xFF38BDF8);
+                styleBox(btnQuickRemoteMode, 0xFF0C4A6E, 0xFF38BDF8, dp(999));
+            }
         }
 
         if (lastConnVisualKey != visualKey) {
             lastConnVisualKey = visualKey;
-            if (visualKey == 10) {
+            if (visualKey == 10 || visualKey == 3) {
                 styleBox(connStrip, 0xFF06281E, 0xFF10B981, dp(12));
-            } else if (visualKey == 3) {
+            } else if (visualKey == 4) {
                 styleBox(connStrip, 0xFF0A2239, 0xFF38BDF8, dp(12));
             } else if (visualKey == 5) {
                 styleBox(connStrip, 0xFF2B1219, 0xFFEF4444, dp(12));
+            } else if (visualKey == 6) {
+                styleBox(connStrip, BG_SURFACE, 0xFF334155, dp(12));
             } else {
                 styleBox(connStrip, BG_SURFACE, BORDER_ACCENT, dp(12));
             }
@@ -1669,12 +1699,14 @@ public final class PhoneMainActivity extends Activity
                     + RemoteEnvelope.formatAuthStatusSummary(authErr));
         } else {
             long lastWifi = remoteCtrl.getLastCarWifiCheckInMs();
-            boolean online = remoteCtrl.isCarWifiRecentlyOnline();
+            boolean srvReach = remoteCtrl.isServerReachable();
+            boolean online = srvReach && remoteCtrl.isCarWifiRecentlyOnline();
             String host = store.getRemoteServerUrl().replace("https://", "");
             boolean hasPw = !store.getRemoteAccountToken().isEmpty() || remoteCtrl.isKnownPrivateServer();
             String modeTag = hasPw ? "Private Server" : "Open Server";
             String seenTag = lastWifi <= 0L ? "never checked in" : ("checked in " + formatRelativeAgoShort(lastWifi));
-            setTextIfChanged(tvProfWifiStatus, "Wi-Fi Server: " + host + " (" + (online ? "Online" : "Offline")
+            String stateTag = online ? "Car Online" : (srvReach ? "Server Online · Car Offline" : "Server Unreachable");
+            setTextIfChanged(tvProfWifiStatus, "Wi-Fi Server: " + host + " (" + stateTag
                     + " \u00B7 " + seenTag + " \u00B7 " + modeTag + ")");
         }
 

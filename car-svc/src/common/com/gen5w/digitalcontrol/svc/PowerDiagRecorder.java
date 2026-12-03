@@ -118,19 +118,8 @@ final class PowerDiagRecorder {
 
         long up = SystemClock.uptimeMillis();
         long el = SystemClock.elapsedRealtime();
-        record("BOOT-INIT", "PowerDiagRecorder v1.1.4 initialized | uptimeMs=" + up
+        record("BOOT-INIT", "PowerDiagRecorder v1.1.6 initialized | uptimeMs=" + up
                 + " elapsedMs=" + el + " deepSleepSoFarMs=" + (el - up));
-
-        // Only skip immediate boot-time USB auto-export during the first 75s of cold boot on an installer stick
-        // so NEMESIS can finish installing cleanly, while still auto-exporting whenever the user plugs in ANY USB stick
-        // (including their NEMESIS stick!) after testing.
-        if (el < 75_000L) {
-            for (File usb : findMountedUsbDirs()) {
-                if (new File(usb, "NEMESIS.data").isFile() && !new File(usb, "DigitalControlLogs").isDirectory()) {
-                    dumpedUsbMounts.add(usb.getAbsolutePath());
-                }
-            }
-        }
     }
 
     static void purgeAll() {
@@ -272,12 +261,7 @@ final class PowerDiagRecorder {
                 }
             }
         }
-
-        // Check for newly inserted USB stick every 6s so user can simply plug in a USB drive to grab all logs!
-        if ((nowElapsed - lastUsbScanElapsedMs) >= USB_CHECK_INTERVAL_MS) {
-            lastUsbScanElapsedMs = nowElapsed;
-            checkUsbAutoExport(bridgeInternalSummary, pmHelper, screenAwake);
-        }
+        // Manual USB export only (triggered via in-car "Export Diagnostics to USB" button).
     }
 
     static void captureMilestoneSnapshotAsync(final String label, final String bridgeSummary) {
@@ -570,7 +554,7 @@ final class PowerDiagRecorder {
         long up = SystemClock.uptimeMillis();
         long el = SystemClock.elapsedRealtime();
         sb.append("========================================================================\n");
-        sb.append("  DIGITAL CONTROL+ HEAD-UNIT POWER & SLEEP DIAGNOSTIC REPORT (v1.1.4)\n");
+        sb.append("  DIGITAL CONTROL+ HEAD-UNIT POWER & SLEEP DIAGNOSTIC REPORT (v1.1.6)\n");
         sb.append("========================================================================\n");
         sb.append("Generated      : ").append(formatNow()).append('\n');
         sb.append("elapsedRealtime: ").append(el).append(" ms (").append(el / 1000L).append(" s)\n");

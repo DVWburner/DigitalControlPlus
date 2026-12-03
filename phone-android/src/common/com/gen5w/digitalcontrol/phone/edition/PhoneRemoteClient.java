@@ -42,6 +42,8 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
 
     private volatile boolean remoteFallbackActive = true;
     private volatile boolean polling = false;
+    private volatile boolean serverReachable = false;
+    private volatile long lastServerContactMs = 0L;
     private volatile long lastCarCheckInMs = 0L;
     private volatile int authErrorState = RemoteEnvelope.AUTH_NONE;
     private volatile boolean knownPrivateServer = false;
@@ -87,6 +89,13 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
     public void setRemoteFallbackActive(boolean enabled) {
         this.remoteFallbackActive = enabled;
         notifyQueueChanged();
+    }
+
+    @Override
+    public boolean isServerReachable() {
+        if (!store.isRemoteServerConfigured() || !serverReachable) return false;
+        long age = System.currentTimeMillis() - lastServerContactMs;
+        return age >= -120_000L && age <= 35_000L;
     }
 
     @Override
@@ -143,6 +152,8 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
                 try {
                     HttpReply rep = sendHttp("GET", norm + "/api/v1/health", null, null, null);
                     if (rep.code >= 200 && rep.code < 300 && rep.body != null) {
+                        serverReachable = true;
+                        lastServerContactMs = System.currentTimeMillis();
                         boolean reqPw = RemoteEnvelope.parseHealthRequiresPassword(rep.body);
                         knownPrivateServer = reqPw;
                         String mode = reqPw ? "private" : "open";
@@ -158,9 +169,11 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
                         }
                         res = new PhoneEditionBridge.HealthCheckResult(true, reqPw, mode, "");
                     } else {
+                        serverReachable = false;
                         res = new PhoneEditionBridge.HealthCheckResult(false, false, "", "HTTP " + rep.code);
                     }
                 } catch (Throwable e) {
+                    serverReachable = false;
                     res = new PhoneEditionBridge.HealthCheckResult(false, false, "", e.getMessage());
                 }
                 final PhoneEditionBridge.HealthCheckResult finalRes = res;
@@ -373,13 +386,22 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
             String pw = store.getRemoteAccountToken();
             HttpReply rep = sendHttp("GET", url, null, pw, sig);
             if (rep.code == 401) {
+                serverReachable = true;
+                lastServerContactMs = System.currentTimeMillis();
                 handleUnauthorized(baseUrl, rep.body, !pw.isEmpty(), false);
                 return;
             }
             if (rep.code < 200 || rep.code >= 300 || rep.body == null || rep.body.isEmpty()) {
+                boolean wasReachable = serverReachable;
+                serverReachable = false;
+                if (wasReachable) {
+                    notifyQueueChanged();
+                }
                 return;
             }
-            boolean uiNeedsUpdate = false;
+            boolean uiNeedsUpdate = !serverReachable;
+            serverReachable = true;
+            lastServerContactMs = System.currentTimeMillis();
             if (authErrorState != RemoteEnvelope.AUTH_NONE) {
                 authErrorState = RemoteEnvelope.AUTH_NONE;
                 uiNeedsUpdate = true;
@@ -453,6 +475,11 @@ final class PhoneRemoteClient implements PhoneEditionBridge.Controller {
                 notifyQueueChanged();
             }
         } catch (Throwable ignored) {
+            boolean wasReachable = serverReachable;
+            serverReachable = false;
+            if (wasReachable) {
+                notifyQueueChanged();
+            }
         }
     }
 

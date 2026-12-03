@@ -5,14 +5,14 @@ import android.content.Context;
 import com.gen5w.digitalcontrol.TrustVault;
 
 /**
- * Unified build configuration: Bluetooth companion control out-of-the-box, plus optional
- * user-configured self-hosted E2EE Remote Relay (disabled/blank until user specifies a server URL).
+ * Unified build configuration: Bluetooth companion control + default community E2EE Remote Relay
+ * (https://remote.ioniqthemes.com), easily customizable or switchable to any self-hosted server.
  */
 public final class EditionConfig {
     public static final boolean REMOTE_ENABLED = true;
-    public static final String EDITION_LABEL = "Bluetooth + Optional Remote Server";
+    public static final String EDITION_LABEL = "Bluetooth + Remote Server";
     public static final String IPC_SOCKET_NAME = "gen5w_digitalctl_pub";
-    public static final String DEFAULT_REMOTE_URL = "";
+    public static final String DEFAULT_REMOTE_URL = "https://remote.ioniqthemes.com";
 
     public static final class HealthCheckResult {
         public final boolean reachable;

@@ -6,7 +6,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $Root = Split-Path -Parent $PSScriptRoot
-$Version = "1.1.4"
+$Version = "1.1.6"
 $ModId = "gen5w-digital-control"
 $NemesisPkgId = "gen5w.digitalcontrol"
 $ModDisplayName = "Digital Control+"
@@ -400,8 +400,8 @@ if ($CarXml -notmatch "android\.permission\.INTERNET" -or $PhXml -notmatch "andr
 $SvcDexText = Read-ZipEntryAsciiText $OutSvcJar "classes.dex"
 $CarDexText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Join-Path $CarDex "classes.dex")))
 $PhDexText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes((Join-Path $PhDex "classes.dex")))
-if ($CarDexText.Contains("ioniqthemes") -or $PhDexText.Contains("ioniqthemes")) {
-    throw "Found hardcoded 'ioniqthemes' server URL in classes.dex — default server URL must be blank!"
+if (-not $CarDexText.Contains("https://remote.ioniqthemes.com")) {
+    throw "Missing default community server URL (https://remote.ioniqthemes.com) in Car APK classes.dex!"
 }
 foreach ($pair in @(
     @("ControlDaemon", $SvcDexText),
@@ -415,7 +415,7 @@ foreach ($pair in @(
 if (-not ($CarDexText.Contains("CarRemoteRelayWorker") -and $PhDexText.Contains("PhoneRemoteClient"))) {
     throw "Missing E2EE remote relay client classes in unified build!"
 }
-Write-Host "ok  Verified zero HMG-API class references and blank default remote server URL"
+Write-Host "ok  Verified zero HMG-API class references and default community server (https://remote.ioniqthemes.com)"
 
 Invoke-Checked $Java @("-Xmx512M", "-jar", $ApkSignerJar, "verify", "--min-sdk-version", "19", $OutCarApk) "Verify Car APK v1 signature"
 Invoke-Checked $Java @("-Xmx512M", "-jar", $ApkSignerJar, "verify", "--min-sdk-version", "24", $OutPhoneApk) "Verify Phone APK v1+v2 signature"

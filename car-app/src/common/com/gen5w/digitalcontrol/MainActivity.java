@@ -495,7 +495,6 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
 
         LinearLayout qRow2 = makeRow();
         addQuickCmdBtn(qRow2, "Open Hatch", "trunk_open", "", 0xFF0284C7);
-        addQuickCmdBtn(qRow2, "Close Hatch", "trunk_close", "", 0xFF1E3A5F);
         addQuickCmdBtn(qRow2, "Charge Port", "charge_door_toggle", "", 0xFF0EA5E9);
         quickCard.addView(qRow2);
 
@@ -591,8 +590,8 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
             remCard.addView(remCfgBtnRow);
 
             TextView usbAutoNote = makeLabel(
-                    "Auto-Logging ON: Plugging in any FAT32 USB stick automatically saves /DigitalControlLogs/ to USB.",
-                    13f, 0xFF6EE7B7, false);
+                    "Plug in a FAT32 USB stick and tap 'Export Diagnostics to USB' to save /DigitalControlLogs/.",
+                    13f, 0xFF94A3B8, false);
             usbAutoNote.setPadding(0, 4, 0, 0);
             remCard.addView(usbAutoNote);
         }
@@ -1234,10 +1233,28 @@ public final class MainActivity extends Activity implements CarLinkService.UiLis
                         t.start();
                     }
                 };
+                final Runnable confirmThenSend = "trunk_open".equals(cmd)
+                        ? new Runnable() {
+                            @Override
+                            public void run() {
+                                new AlertDialog.Builder(MainActivity.this)
+                                        .setTitle("Open Hatch?")
+                                        .setMessage("This app can open the back hatch, but cannot close it afterward due to a vehicle safety restriction. You will need to close it using the tailgate button, dash button, or key fob.\n\nOpen the hatch now?")
+                                        .setPositiveButton("Open Hatch", new DialogInterface.OnClickListener() {
+                                            @Override
+                                            public void onClick(DialogInterface dialog, int which) {
+                                                sendCmd.run();
+                                            }
+                                        })
+                                        .setNegativeButton("Cancel", null)
+                                        .show();
+                            }
+                        }
+                        : sendCmd;
                 if (linkService != null) {
-                    runWithPinGate(linkService.getVault(), sendCmd);
+                    runWithPinGate(linkService.getVault(), confirmThenSend);
                 } else {
-                    sendCmd.run();
+                    confirmThenSend.run();
                 }
             }
         });

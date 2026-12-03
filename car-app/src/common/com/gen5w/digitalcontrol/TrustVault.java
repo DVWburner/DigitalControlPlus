@@ -106,6 +106,7 @@ public final class TrustVault {
     private String carPubSpkiB64 = "";
     private String carPrivPkcs8B64 = "";
     private String remoteServerUrl = EditionConfig.DEFAULT_REMOTE_URL;
+    private boolean remoteServerExplicitlySet = false;
     private String remoteAccountToken = "";
     private final Map<String, String> serverPasswordsByUrl = new LinkedHashMap<String, String>();
     private volatile long trustRevision = 1L;
@@ -208,6 +209,8 @@ public final class TrustVault {
         carId = "";
         carPubSpkiB64 = "";
         carPrivPkcs8B64 = "";
+        remoteServerUrl = EditionConfig.DEFAULT_REMOTE_URL;
+        remoteServerExplicitlySet = false;
         remoteAccountToken = "";
         serverPasswordsByUrl.clear();
         phones.clear();
@@ -329,6 +332,7 @@ public final class TrustVault {
     public synchronized void setRemoteServerUrl(String url) {
         String normalized = RemoteEnvelope.normalizeServerUrl(url);
         this.remoteServerUrl = normalized;
+        this.remoteServerExplicitlySet = true;
         if (normalized.isEmpty()) {
             this.remoteAccountToken = "";
         } else {
@@ -409,7 +413,12 @@ public final class TrustVault {
             carId = j.optString("carId", "");
             carPubSpkiB64 = j.optString("carPubSpkiB64", "");
             carPrivPkcs8B64 = j.optString("carPrivPkcs8B64", "");
+            remoteServerExplicitlySet = j.optBoolean("remoteServerExplicitlySet", false);
             remoteServerUrl = j.optString("remoteServerUrl", EditionConfig.DEFAULT_REMOTE_URL);
+            if (!remoteServerExplicitlySet && (remoteServerUrl == null || remoteServerUrl.trim().isEmpty())
+                    && EditionConfig.DEFAULT_REMOTE_URL != null && !EditionConfig.DEFAULT_REMOTE_URL.isEmpty()) {
+                remoteServerUrl = EditionConfig.DEFAULT_REMOTE_URL;
+            }
             remoteAccountToken = j.optString("remoteAccountToken", "").trim();
             serverPasswordsByUrl.clear();
             JSONObject pwMap = j.optJSONObject("serverPasswordsByUrl");
@@ -469,6 +478,7 @@ public final class TrustVault {
             j.put("carPubSpkiB64", carPubSpkiB64);
             j.put("carPrivPkcs8B64", carPrivPkcs8B64);
             j.put("remoteServerUrl", remoteServerUrl);
+            j.put("remoteServerExplicitlySet", remoteServerExplicitlySet);
             j.put("remoteAccountToken", remoteAccountToken);
             JSONObject pwObj = new JSONObject();
             for (Map.Entry<String, String> e : serverPasswordsByUrl.entrySet()) {

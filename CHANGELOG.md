@@ -2,6 +2,25 @@
 
 All notable changes to **Digital Control+** (`gen5w.digitalcontrol`) are documented in this file.
 
+## [1.1.6] - 2026-12-02
+
+### Added
+- **Default Community Remote Server (`https://remote.ioniqthemes.com`):**
+  - Pre-configured `https://remote.ioniqthemes.com` as the out-of-the-box remote server in the Gen5W car app (`EditionConfig` / `TrustVault`) so new installs get remote Wi-Fi access immediately after Bluetooth pairing, while still allowing users to switch to any self-hosted server or disable Wi-Fi explicitly.
+- **Passive `IVRListener` Tailgate Telemetry (`DirectCarServiceBridge`):**
+  - Monitors live `PTGOpnClsState` and `PTGAntiPinchSnsr` callbacks on `com.hkmc.vr` with zero extra CAN TX.
+
+### Changed
+- **Android Companion App Connection Status Colors (`PhoneMainActivity`, `PhoneRemoteClient`):**
+  - **Green** now indicates the car is connected via either Bluetooth or Wi-Fi (both the top status box and Wi-Fi pill).
+  - **Blue** on the Wi-Fi pill / status box now indicates the phone can reach the remote server while the car is not currently checked in.
+  - **Dark** on the Wi-Fi pill / status box now indicates the phone itself cannot reach the remote server (or Wi-Fi mode is turned off).
+- **Back Hatch Controls (Car App, Android Phone App, iOS Phone App):**
+  - Removed the **Close Hatch** button from all apps (confirmed on hardware that vehicles without capacitive pinch strips, `PTGAntiPinchSnsr != 1`, block AVN-originated CAN close at the PTG ECU).
+  - Added an explicit confirmation warning on **Open Hatch** across the Car, Android, and iOS apps notifying the user that the app cannot close the hatch afterward and it must be closed using the tailgate button, dash button, or key fob.
+- **Manual-Only USB Diagnostics Export (`PowerDiagRecorder`):**
+  - Disabled automatic USB stick auto-dumping on insertion while keeping the manual **Export Diagnostics to USB** button in the in-car app.
+
 ## [1.1.4] - 2026-12-02
 
 ### Added

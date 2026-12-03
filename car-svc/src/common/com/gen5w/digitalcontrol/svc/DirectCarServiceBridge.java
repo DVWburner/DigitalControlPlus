@@ -52,6 +52,17 @@ final class DirectCarServiceBridge {
 
     private static final String SVC_VR = "com.hkmc.vr";
     private static final String IFACE_VR = "com.hkmc.vr.IVRService";
+    private static final String IFACE_VR_LISTENER = "com.hkmc.vr.IVRListener";
+    private static final int FB_VR_ON_PTGM_OPT = 0x15;
+    private static final int FB_VR_ON_PTG_ANTIPINCH = 0x16;
+    private static final int FB_VR_ON_PTG_CMD_WARN = 0x17;
+    private static final int FB_VR_ON_PTG_OPN_CLS = 0x18;
+    private static final int FB_VR_ON_PTG_TRUNK_TLGT = 0x19;
+    private static final int FB_VR_ON_EXIST_TRUNK_TLGT = 0x26;
+    private static final int FB_VR_ON_EXIST_PTGCNTL = 0x27;
+    private static final long TRUNK_CLOSE_HOLD_MAX_MS = 8500L;
+    private static final long TRUNK_CLOSE_PULSE_MS = 200L;
+    private static final long TRUNK_CLOSE_MIN_CHECK_MS = 1200L;
 
     private static final String SVC_TMU = "com.hkmc.micom.tmu";
     private static final String IFACE_TMU = "com.hkmc.tmu.ITMUService";
@@ -129,6 +140,24 @@ final class DirectCarServiceBridge {
     private IBinder datcListenerBinder;
     private IBinder registeredClusterService;
     private IBinder clusterListenerBinder;
+    private IBinder registeredVrService;
+    private IBinder vrListenerBinder;
+    private volatile int txVrPtgmOpt = -1;
+    private volatile int txVrPtgAntiPinch = -1;
+    private volatile int txVrPtgCmdWarn = -1;
+    private volatile int txVrPtgOpnCls = -1;
+    private volatile int txVrPtgTrunkTlgt = -1;
+    private volatile int txVrExistTrunkTlgt = -1;
+    private volatile int txVrExistPtgCntl = -1;
+    private volatile int vrPtgmOpt = -1;
+    private volatile int vrPtgAntiPinch = -1;
+    private volatile int vrPtgCmdWarn = -1;
+    private volatile int vrPtgOpnClsState = -1;
+    private volatile int vrPtgTrunkTlgtOpt = -1;
+    private volatile int vrExistTrunkTlgt = -1;
+    private volatile int vrExistPtgCntl = -1;
+    private final AtomicInteger trunkHoldGen = new AtomicInteger(0);
+    private volatile boolean trunkCloseHolding = false;
     private volatile int txClusterBattInfo = -1;
     private volatile int clusterBattTempMinC = Integer.MIN_VALUE;
     private volatile int clusterBattCondInd = -1;
@@ -237,6 +266,7 @@ final class DirectCarServiceBridge {
                 && lastAccStatus != ACC_STATUS_ACCON
                 && !remoteClimateActive
                 && !directCondActive
+                && !trunkCloseHolding
                 && activeCommandDepth.get() == 0;
     }
 
@@ -252,6 +282,10 @@ final class DirectCarServiceBridge {
                 + ",tmuRdy=" + (tmuRdyAsserted ? 1 : 0)
                 + ",datcVr=" + (datcVrEnabled ? 1 : 0)
                 + ",vrSig=" + (vrSignalsEnabled ? 1 : 0)
+                + ",ptgSt=" + vrPtgOpnClsState
+                + ",ptgPinch=" + vrPtgAntiPinch
+                + ",ptgWarn=" + vrPtgCmdWarn
+                + ",ptgHold=" + (trunkCloseHolding ? 1 : 0)
                 + ",cond=" + (directCondActive ? 1 : 0)
                 + ",lowPwr=" + (isLowPowerStandby() ? 1 : 0);
     }
@@ -269,6 +303,7 @@ final class DirectCarServiceBridge {
             out.put("power.acc_status", String.valueOf(lastAccStatus));
         }
         if (isPreparingOrSystemOff()) {
+            cancelTrunkCloseHold();
             releaseIdleCanTxSignals();
             return;
         }
@@ -306,6 +341,7 @@ final class DirectCarServiceBridge {
         boolean canTxAllowed = ignOn || isReady || isUtilOn || (lastAccStatus == ACC_STATUS_ACCON);
         ensureBcmListenerRegistered(canTxAllowed);
         ensureDatcListenerRegistered();
+        ensureVrListenerRegistered();
         ensureClusterListenerAndRequestBattInfo(canTxAllowed);
 
         // Fast vehicle state
@@ -681,6 +717,10 @@ final class DirectCarServiceBridge {
         }
         if (bcmTrunkOpen == 0 || bcmTrunkOpen == 1) {
             out.put("trunk.open", bcmTrunkOpen == 1 ? "1" : "0");
+        } else if (vrPtgOpnClsState == 1) {
+            out.put("trunk.open", "0");
+        } else if (vrPtgOpnClsState >= 2 && vrPtgOpnClsState <= 6) {
+            out.put("trunk.open", "1");
         }
         putOpenFlag(out, "hood.open", bcmHoodOpen);
 
@@ -762,24 +802,33 @@ final class DirectCarServiceBridge {
 
         // --- Trunk / Hatch / Power Tailgate ---
         if ("trunk_open".equals(cmd) || "trunk_close".equals(cmd) || "trunk_toggle".equals(cmd)) {
-            boolean currentlyOpen = "1".equals(snap.get("trunk.open")) || bcmTrunkOpen == 1;
+            boolean currentlyOpen = "1".equals(snap.get("trunk.open")) || bcmTrunkOpen == 1
+                    || (vrPtgOpnClsState >= 2 && vrPtgOpnClsState <= 6);
             boolean wantOpen = "trunk_open".equals(cmd) || ("trunk_toggle".equals(cmd) && !currentlyOpen);
             if ("0".equals(snap.get("gear.park"))) {
                 return new CommandReply(false, "Refused: Car must be in PARK for Trunk/Hatch");
             }
+            ensureVrListenerRegistered();
             refreshTrunkVrSignals();
-            // OEM VoiceHandler uses C_PTGCNTLCmdAVN (1=Open, 0/2=Close) and C_TrunkTlgtCmdAVN (1=Open, 2=Close).
-            // Send both VR signals cleanly so whichever CAN IL signal the PTG module monitors is triggered.
-            boolean okPtg = callIntWrite1(SVC_VR, IFACE_VR, "set_PTGCNTL_Cmd_AVN", wantOpen ? 1 : 0);
-            if (!wantOpen) {
-                sleepMs(120L);
-                okPtg = callIntWrite1(SVC_VR, IFACE_VR, "set_PTGCNTL_Cmd_AVN", 2) || okPtg;
+            if (wantOpen) {
+                cancelTrunkCloseHold();
+                // OEM HKMC_VoiceHandler FeatureVehicle.gm(1) -> aN calls set_PTGCNTL_Cmd_AVN(1)
+                boolean okPtg = callIntWrite1(SVC_VR, IFACE_VR, "set_PTGCNTL_Cmd_AVN", 1);
+                boolean okTlgt = (vrExistPtgCntl != 1)
+                        && callIntWrite1(SVC_VR, IFACE_VR, "set_TrunkTlgt_Cmd_AVN", 1);
+                PowerDiagRecorder.record("TRUNK-OPEN-TX", "okPtg=" + okPtg + " okTlgt=" + okTlgt
+                        + " ptgOpt=" + vrPtgmOpt + " pinch=" + vrPtgAntiPinch
+                        + " warn=" + vrPtgCmdWarn + " state=" + vrPtgOpnClsState
+                        + " tlgtOpt=" + vrPtgTrunkTlgtOpt + " exPtg=" + vrExistPtgCntl
+                        + " exTlgt=" + vrExistTrunkTlgt + " bcmOpen=" + bcmTrunkOpen);
+                boolean ok = okPtg || okTlgt;
+                return new CommandReply(ok, ok
+                        ? "Hatch / Trunk OPEN requested"
+                        : "Hatch / PTG command unavailable");
             }
-            boolean okTlgt = callIntWrite1(SVC_VR, IFACE_VR, "set_TrunkTlgt_Cmd_AVN", wantOpen ? 1 : 2);
-            boolean ok = okPtg || okTlgt;
-            return new CommandReply(ok, ok
-                    ? (wantOpen ? "Hatch / Trunk OPEN requested" : "Hatch / Trunk CLOSE requested")
-                    : "Hatch / PTG command unavailable");
+            // OEM HKMC_VoiceHandler FeatureVehicle.gm(0) -> aO calls set_PTGCNTL_Cmd_AVN(0) (never 2).
+            // On Ioniq 5 (PTGAntiPinchSnsr=0), PTGM requires continuous hold (~6-7s) until latched.
+            return startTrunkCloseHold();
         }
         if ("trunk_height_set".equals(cmd)) {
             int lvl = Math.max(0, Math.min(4, parseIntSafe(arg, 4)));
@@ -1427,6 +1476,68 @@ final class DirectCarServiceBridge {
         sleepMs(80L);
     }
 
+    private void cancelTrunkCloseHold() {
+        trunkHoldGen.incrementAndGet();
+        trunkCloseHolding = false;
+    }
+
+    private CommandReply startTrunkCloseHold() {
+        // Vehicles without capacitive pinch strips (PTGAntiPinchSnsr != 1, e.g., Ioniq 5) block AVN CAN close at the PTG ECU.
+        if (vrPtgAntiPinch >= 0 && vrPtgAntiPinch != 1) {
+            return new CommandReply(false, "Hatch close is blocked by vehicle safety interlock (use tailgate/dash/fob button)");
+        }
+        final int myGen = trunkHoldGen.incrementAndGet();
+        trunkCloseHolding = true;
+        boolean okFirst = callIntWrite1(SVC_VR, IFACE_VR, "set_PTGCNTL_Cmd_AVN", 0);
+        lastCanTxCmdMs = System.currentTimeMillis();
+        if (!okFirst) {
+            if (trunkHoldGen.get() == myGen) {
+                trunkCloseHolding = false;
+            }
+            return new CommandReply(false, "Hatch / PTG command unavailable");
+        }
+        Thread holdThread = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long startMs = System.currentTimeMillis();
+                try {
+                    while (trunkHoldGen.get() == myGen) {
+                        sleepMs(TRUNK_CLOSE_PULSE_MS);
+                        if (trunkHoldGen.get() != myGen || isPreparingOrSystemOff()) {
+                            break;
+                        }
+                        Integer gearP = callIntNoArg(SVC_SYSTEM, IFACE_SYSTEM, "getGearPStatus", false);
+                        if (gearP != null && gearP.intValue() == 0) {
+                            break;
+                        }
+                        long elapsed = System.currentTimeMillis() - startMs;
+                        int st = vrPtgOpnClsState;
+                        int bo = bcmTrunkOpen;
+                        if (elapsed >= TRUNK_CLOSE_MIN_CHECK_MS) {
+                            if (st == 1 || (bo == 0 && (st < 0 || st == 1))) {
+                                break;
+                            }
+                        }
+                        if (elapsed >= TRUNK_CLOSE_HOLD_MAX_MS) {
+                            break;
+                        }
+                        callIntWrite1(SVC_VR, IFACE_VR, "set_PTGCNTL_Cmd_AVN", 0);
+                        lastCanTxCmdMs = System.currentTimeMillis();
+                    }
+                } catch (Throwable ignored) {
+                } finally {
+                    if (trunkHoldGen.get() == myGen) {
+                        trunkCloseHolding = false;
+                        lastCanTxCmdMs = System.currentTimeMillis();
+                    }
+                }
+            }
+        }, "Gen5W-TrunkCloseHold");
+        holdThread.setDaemon(true);
+        holdThread.start();
+        return new CommandReply(true, "Hatch / Trunk CLOSE requested");
+    }
+
     private void enableDualZoneSync() {
         if (!callDatcSetVr(22, 1, 0)) {
             callDatcSetFront(22, 1);
@@ -1747,6 +1858,84 @@ final class DirectCarServiceBridge {
                 b.transact(regTx.code, data, reply, 0);
                 reply.readException();
                 registeredDatcService = b;
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private synchronized void ensureVrListenerRegistered() {
+        IBinder b = getBinder(SVC_VR);
+        if (b == null || !b.isBinderAlive()) {
+            registeredVrService = null;
+            return;
+        }
+        if (registeredVrService == b && vrListenerBinder != null) return;
+        try {
+            txVrPtgmOpt = resolveListenerTx(IFACE_VR_LISTENER, "onPTGMOpt", FB_VR_ON_PTGM_OPT);
+            txVrPtgAntiPinch = resolveListenerTx(IFACE_VR_LISTENER, "onPTGAntiPinchSnsr", FB_VR_ON_PTG_ANTIPINCH);
+            txVrPtgCmdWarn = resolveListenerTx(IFACE_VR_LISTENER, "onPTGCmdWarn", FB_VR_ON_PTG_CMD_WARN);
+            txVrPtgOpnCls = resolveListenerTx(IFACE_VR_LISTENER, "onPTGOpnClsState", FB_VR_ON_PTG_OPN_CLS);
+            txVrPtgTrunkTlgt = resolveListenerTx(IFACE_VR_LISTENER, "onPTGTrunkTlgt", FB_VR_ON_PTG_TRUNK_TLGT);
+            txVrExistTrunkTlgt = resolveListenerTx(IFACE_VR_LISTENER, "onExist_C_TrunkTlgtCmdAVN", FB_VR_ON_EXIST_TRUNK_TLGT);
+            txVrExistPtgCntl = resolveListenerTx(IFACE_VR_LISTENER, "onExist_C_PTGCNTLCmdAVN", FB_VR_ON_EXIST_PTGCNTL);
+
+            if (vrListenerBinder == null) {
+                vrListenerBinder = new Binder() {
+                    {
+                        attachInterface(null, IFACE_VR_LISTENER);
+                    }
+
+                    @Override
+                    protected boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                        if (code == INTERFACE_TRANSACTION) {
+                            if (reply != null) reply.writeString(IFACE_VR_LISTENER);
+                            return true;
+                        }
+                        try {
+                            if (code == txVrPtgmOpt) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrPtgmOpt = data.readInt();
+                            } else if (code == txVrPtgAntiPinch) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrPtgAntiPinch = data.readInt();
+                            } else if (code == txVrPtgCmdWarn) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrPtgCmdWarn = data.readInt();
+                            } else if (code == txVrPtgOpnCls) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrPtgOpnClsState = data.readInt();
+                            } else if (code == txVrPtgTrunkTlgt) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrPtgTrunkTlgtOpt = data.readInt();
+                            } else if (code == txVrExistTrunkTlgt) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrExistTrunkTlgt = data.readInt();
+                            } else if (code == txVrExistPtgCntl) {
+                                data.enforceInterface(IFACE_VR_LISTENER);
+                                vrExistPtgCntl = data.readInt();
+                            }
+                        } catch (Throwable ignored) {
+                        }
+                        if ((flags & FLAG_ONEWAY) == 0 && reply != null) {
+                            answerSafeReply(data, reply);
+                        }
+                        return true;
+                    }
+                };
+            }
+            TxEntry addTx = resolveTxByName(IFACE_VR, "addListener");
+            int addCode = addTx != null ? addTx.code : 1;
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(IFACE_VR);
+                data.writeStrongBinder(vrListenerBinder);
+                b.transact(addCode, data, reply, 0);
+                reply.readException();
+                registeredVrService = b;
             } finally {
                 data.recycle();
                 reply.recycle();
@@ -2621,7 +2810,7 @@ final class DirectCarServiceBridge {
     }
 
     private void maintainIdlePowerHygiene(Map<String, String> out, boolean canTxAllowed) {
-        if (activeCommandDepth.get() > 0) {
+        if (activeCommandDepth.get() > 0 || trunkCloseHolding) {
             return;
         }
         long now = System.currentTimeMillis();

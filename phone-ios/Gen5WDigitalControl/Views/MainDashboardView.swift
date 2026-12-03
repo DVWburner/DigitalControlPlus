@@ -111,7 +111,7 @@ struct MainDashboardView: View {
             }
         }
         .confirmationDialog(
-            "Confirm Action",
+            pendingSafetyConfirm?.action == "trunk_open" ? "Open Hatch?" : "Confirm Action",
             isPresented: Binding(
                 get: { pendingSafetyConfirm != nil },
                 set: { if !$0 { pendingSafetyConfirm = nil } }
@@ -119,7 +119,7 @@ struct MainDashboardView: View {
             titleVisibility: .visible
         ) {
             if let pending = pendingSafetyConfirm {
-                Button("Send '\(pending.label)'") {
+                Button(pending.action == "trunk_open" ? "Open Hatch" : "Send '\(pending.label)'") {
                     let chosen = pending
                     pendingSafetyConfirm = nil
                     checkOfflineAndDispatch(chosen)
@@ -127,6 +127,10 @@ struct MainDashboardView: View {
             }
             Button("Cancel", role: .cancel) {
                 pendingSafetyConfirm = nil
+            }
+        } message: {
+            if pendingSafetyConfirm?.action == "trunk_open" {
+                Text("This app cannot close the hatch afterward due to a vehicle safety restriction. You will need to close it manually using the tailgate button, dash button, or key fob.")
             }
         }
         .alert(
@@ -645,7 +649,6 @@ struct MainDashboardView: View {
                     }
                     HStack(spacing: 8) {
                         ctrlButton("Open Hatch", action: "trunk_open", tint: .cyan, confirm: true)
-                        ctrlButton("Close Hatch", action: "trunk_close", tint: .indigo, confirm: true)
                     }
                 }
 

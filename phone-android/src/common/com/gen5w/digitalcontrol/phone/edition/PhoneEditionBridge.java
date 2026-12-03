@@ -62,6 +62,7 @@ public final class PhoneEditionBridge {
     public interface Controller {
         boolean isRemoteFallbackActive();
         void setRemoteFallbackActive(boolean enabled);
+        boolean isServerReachable();
         boolean isCarWifiRecentlyOnline();
         long getLastCarWifiCheckInMs();
         int getAuthErrorState();
